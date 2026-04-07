@@ -54,7 +54,7 @@ import json
 import logging
 import os
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -146,6 +146,13 @@ def _daily_pnl_path() -> Path | None:
 
 
 RELAY_URL: str = os.environ.get("RELAY_URL", "")
+CONTROL_SECRET: str = os.environ.get("CONTROL_SECRET", "")
+
+
+def _relay_auth_headers() -> dict[str, str]:
+    """Return X-Control-Secret header for protected relay endpoints."""
+    return {"X-Control-Secret": CONTROL_SECRET} if CONTROL_SECRET else {}
+
 
 # ---------------------------------------------------------------------------
 # Config I/O
@@ -401,7 +408,7 @@ def _build_where_clause(
         conditions.append(f"{prefix}account_id = ?")
         params.append(account_id)
     if days:
-        cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         conditions.append(f"{prefix}sent_at >= ?")
         params.append(cutoff)
 
@@ -837,7 +844,7 @@ async def tp_get_fills(params: GetTradesInput) -> str:
         where_parts.append("account_id = ?")
         p.append(params.account_id)
     if params.days:
-        cutoff = (datetime.now(UTC) - timedelta(days=params.days)).isoformat()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=params.days)).isoformat()
         where_parts.append("fill_time >= ?")
         p.append(cutoff)
     p.append(params.limit)
@@ -898,7 +905,7 @@ async def tp_get_trade_stats(params: GetStatsInput) -> str:
             "detail": "Set RELAY_DIR to your prop_futures_relay installation to access trade statistics.",
         })
 
-    cutoff = (datetime.now(UTC) - timedelta(days=params.days)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=params.days)).isoformat()
     extra_conds: list[str] = ["sent_at >= ?"]
     extra_params: list[Any] = [cutoff]
     if params.strategy:
@@ -1031,7 +1038,7 @@ async def tp_get_positions() -> str:
         if RELAY_URL:
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get(f"{RELAY_URL}/health/strategies")
+                    resp = await client.get(f"{RELAY_URL}/health/strategies", headers=_relay_auth_headers())
                     if resp.status_code == 200:
                         return _json({"source": "relay_api", "data": resp.json()})
             except Exception:
@@ -1087,7 +1094,7 @@ async def tp_get_daily_pnl() -> str:
     if RELAY_URL:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(f"{RELAY_URL}/health")
+                resp = await client.get(f"{RELAY_URL}/health", headers=_relay_auth_headers())
                 if resp.status_code == 200:
                     health = resp.json()
                     pnl_section = health.get("daily_pnl", health.get("risk", {}))
@@ -1136,7 +1143,7 @@ async def tp_get_relay_health() -> str:
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{RELAY_URL}/health")
+            resp = await client.get(f"{RELAY_URL}/health", headers=_relay_auth_headers())
             return _json({
                 "ok": resp.status_code == 200,
                 "http_status": resp.status_code,
@@ -1179,7 +1186,7 @@ async def tp_get_strategy_health() -> str:
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{RELAY_URL}/health/strategies")
+            resp = await client.get(f"{RELAY_URL}/health/strategies", headers=_relay_auth_headers())
             return _json({
                 "ok": resp.status_code == 200,
                 "http_status": resp.status_code,
