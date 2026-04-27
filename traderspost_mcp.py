@@ -145,13 +145,24 @@ def _daily_pnl_path() -> Path | None:
     return p if p.exists() else None
 
 
-RELAY_URL: str = os.environ.get("RELAY_URL", "")
-CONTROL_SECRET: str = os.environ.get("CONTROL_SECRET", "")
+# Resolved at call-time so dynamic env injection works in all MCP runner setups.
+def _relay_url() -> str:
+    return os.environ.get("RELAY_URL", "")
 
 
 def _relay_auth_headers() -> dict[str, str]:
-    """Return X-Control-Secret header for protected relay endpoints."""
-    return {"X-Control-Secret": CONTROL_SECRET} if CONTROL_SECRET else {}
+    secret = os.environ.get("CONTROL_SECRET", "")
+    return {"X-Control-Secret": secret} if secret else {}
+
+
+def _forge_console_url() -> str:
+    """Return Trident Forge console URL (e.g. http://localhost:8090) if configured."""
+    return os.environ.get("FORGE_CONSOLE_URL", "")
+
+
+def _forge_auth_headers() -> dict[str, str]:
+    token = os.environ.get("CONSOLE_TOKEN", "")
+    return {"X-Console-Token": token} if token else {}
 
 
 # ---------------------------------------------------------------------------
@@ -958,8 +969,9 @@ async def tp_get_trade_stats(params: GetStatsInput) -> str:
         tuple(extra_params),
     )
 
-    fill_conds = ["imported_at >= ?"]
-    fill_params: list[Any] = [cutoff]
+    # Use fill_time (not imported_at) to match the fills table schema
+    fill_conds = ["fill_time >= ?"]
+    fill_params = [cutoff]
     if params.strategy:
         fill_conds.append("strategy = ?")
         fill_params.append(params.strategy)
@@ -1035,10 +1047,11 @@ async def tp_get_positions() -> str:
 
     if not state_files:
         # Fall back to relay health endpoint if configured
-        if RELAY_URL:
+        relay = _relay_url()
+        if relay:
             try:
                 async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get(f"{RELAY_URL}/health/strategies", headers=_relay_auth_headers())
+                    resp = await client.get(f"{relay}/health/strategies", headers=_relay_auth_headers())
                     if resp.status_code == 200:
                         return _json({"source": "relay_api", "data": resp.json()})
             except Exception:
@@ -1091,10 +1104,11 @@ async def tp_get_daily_pnl() -> str:
             logger.warning("daily_pnl_read_failed: %s", e)
 
     # Fall back to relay API
-    if RELAY_URL:
+    relay = _relay_url()
+    if relay:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(f"{RELAY_URL}/health", headers=_relay_auth_headers())
+                resp = await client.get(f"{relay}/health", headers=_relay_auth_headers())
                 if resp.status_code == 200:
                     health = resp.json()
                     pnl_section = health.get("daily_pnl", health.get("risk", {}))
@@ -1135,25 +1149,26 @@ async def tp_get_relay_health() -> str:
         Returns {"error": "not_configured"} if RELAY_URL is not set.
         Returns {"error": "unreachable"} if the relay is down.
     """
-    if not RELAY_URL:
+    relay = _relay_url()
+    if not relay:
         return _json({
             "error": "not_configured",
-            "detail": "Set RELAY_URL env var to your relay's base URL (e.g. https://relay.yourdomain.app).",
+            "detail": "Set RELAY_URL env var to your relay's base URL (e.g. https://relay.themostboringdomain.app).",
         })
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{RELAY_URL}/health", headers=_relay_auth_headers())
+            resp = await client.get(f"{relay}/health", headers=_relay_auth_headers())
             return _json({
                 "ok": resp.status_code == 200,
                 "http_status": resp.status_code,
-                "relay_url": RELAY_URL,
+                "relay_url": relay,
                 "data": resp.json() if resp.status_code == 200 else {"raw": resp.text[:500]},
             })
     except httpx.TimeoutException:
-        return _json({"error": "timeout", "relay_url": RELAY_URL, "detail": "Relay did not respond within 10s"})
+        return _json({"error": "timeout", "relay_url": relay, "detail": "Relay did not respond within 10s"})
     except Exception as e:
-        return _json({"error": "unreachable", "relay_url": RELAY_URL, "detail": str(e)})
+        return _json({"error": "unreachable", "relay_url": relay, "detail": str(e)})
 
 
 @mcp.tool(
@@ -1178,15 +1193,16 @@ async def tp_get_strategy_health() -> str:
         JSON with per-strategy status from the relay API.
         Returns {"error": "not_configured"} if RELAY_URL is not set.
     """
-    if not RELAY_URL:
+    relay = _relay_url()
+    if not relay:
         return _json({
             "error": "not_configured",
-            "detail": "Set RELAY_URL env var to your relay's base URL (e.g. https://relay.yourdomain.app).",
+            "detail": "Set RELAY_URL env var to your relay's base URL (e.g. https://relay.themostboringdomain.app).",
         })
 
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{RELAY_URL}/health/strategies", headers=_relay_auth_headers())
+            resp = await client.get(f"{relay}/health/strategies", headers=_relay_auth_headers())
             return _json({
                 "ok": resp.status_code == 200,
                 "http_status": resp.status_code,
@@ -1194,6 +1210,398 @@ async def tp_get_strategy_health() -> str:
             })
     except Exception as e:
         return _json({"error": "unreachable", "detail": str(e)})
+
+
+# ---------------------------------------------------------------------------
+# Tools — Control (flatten / pause / resume)
+# ---------------------------------------------------------------------------
+
+async def _post_control(path: str, *, action_label: str) -> str:
+    """POST to a control endpoint, trying Forge console first then relay.
+
+    Forge console (FORGE_CONSOLE_URL) is tried first — it owns flatten/pause for
+    trident-forge strategies. Falls back to relay-native control endpoints.
+    Returns structured JSON with ok/error and any response body.
+    """
+    forge = _forge_console_url()
+    relay = _relay_url()
+
+    if not forge and not relay:
+        return _json({
+            "error": "not_configured",
+            "detail": (
+                f"Cannot execute {action_label}. "
+                "Set FORGE_CONSOLE_URL (e.g. http://localhost:8090) or RELAY_URL."
+            ),
+        })
+
+    targets: list[tuple[str, dict[str, str]]] = []
+    if forge:
+        targets.append((forge + path, _forge_auth_headers()))
+    if relay:
+        targets.append((relay + path, _relay_auth_headers()))
+
+    last_err = ""
+    for url, headers in targets:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.post(url, headers=headers)
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = {"raw": resp.text[:500]}
+                return _json({
+                    "ok": resp.status_code < 400,
+                    "action": action_label,
+                    "http_status": resp.status_code,
+                    "response": body,
+                })
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+    return _json({"error": "all_targets_failed", "action": action_label, "detail": last_err})
+
+
+@mcp.tool(
+    name="tp_system_status",
+    annotations={
+        "title": "System Status — Operational Checklist",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def tp_system_status() -> str:
+    """Consolidated operational checklist — run this at the start of every trading session.
+
+    Checks relay health, engine paused state, per-strategy health, current positions,
+    and today's P&L vs limits in a single call. Returns a structured pass/fail for
+    each check so you can confirm the system is ready before any session opens.
+
+    Returns:
+        JSON with:
+        - relay: health check result (ok / unreachable / not_configured)
+        - engine_paused: whether the relay engine is halted
+        - strategies: enabled/disabled/halted state per strategy
+        - positions: current open positions
+        - daily_pnl: estimated P&L vs daily loss limits
+        - checklist: pass/fail summary for each operational check
+        - overall_ready: True only if all checks pass
+    """
+    relay = _relay_url()
+    forge = _forge_console_url()
+    results: dict[str, object] = {}
+    checklist: dict[str, str] = {}
+
+    # 1 — Relay health
+    relay_ok = False
+    if relay:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(f"{relay}/health", headers=_relay_auth_headers())
+                relay_ok = r.status_code == 200
+                try:
+                    results["relay"] = r.json()
+                except Exception:
+                    results["relay"] = {"raw": r.text[:300]}
+                # Extract paused state if present
+                health_data = results["relay"] if isinstance(results["relay"], dict) else {}
+                engine_paused = health_data.get("engine_paused", False)
+                results["engine_paused"] = engine_paused
+                checklist["relay_up"] = "PASS" if relay_ok else "FAIL — relay returned non-200"
+                checklist["engine_running"] = (
+                    "FAIL — engine is PAUSED (new entries blocked)" if engine_paused else "PASS"
+                )
+        except Exception as e:
+            results["relay"] = {"error": str(e)}
+            checklist["relay_up"] = f"FAIL — {e}"
+            checklist["engine_running"] = "UNKNOWN — relay unreachable"
+    else:
+        results["relay"] = "not_configured"
+        checklist["relay_up"] = "SKIP — RELAY_URL not set"
+        checklist["engine_running"] = "SKIP — RELAY_URL not set"
+
+    # 2 — Strategy health
+    strategy_health: dict[str, object] = {}
+    if relay:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.get(f"{relay}/health/strategies", headers=_relay_auth_headers())
+                if r.status_code == 200:
+                    strategy_health = r.json()
+        except Exception:
+            pass
+    results["strategies"] = strategy_health
+
+    halted = [k for k, v in strategy_health.items() if isinstance(v, dict) and v.get("halted")]
+    disabled = [k for k, v in strategy_health.items() if isinstance(v, dict) and not v.get("enabled", True)]
+    checklist["strategy_halts"] = (
+        f"FAIL — halted strategies: {', '.join(halted)}" if halted else "PASS"
+    )
+    checklist["strategy_enabled"] = (
+        f"WARN — disabled strategies: {', '.join(disabled)}" if disabled else "PASS"
+    )
+
+    # 3 — Positions
+    state_files = _read_state_files()
+    results["positions"] = state_files
+    open_pos = [k for k, v in state_files.items() if isinstance(v, dict) and v.get("state") not in ("FLAT", None, "")]
+    checklist["open_positions"] = f"{len(open_pos)} open: {', '.join(open_pos)}" if open_pos else "PASS — all flat"
+
+    # 4 — Daily P&L
+    pnl_data: dict[str, object] = {}
+    pnl_path = _daily_pnl_path()
+    if pnl_path and pnl_path.exists():
+        try:
+            pnl_data = json.loads(pnl_path.read_text())
+        except Exception:
+            pass
+    elif relay:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.get(f"{relay}/health", headers=_relay_auth_headers())
+                if r.status_code == 200:
+                    h = r.json()
+                    pnl_data = h.get("daily_pnl", h.get("risk", {}))
+        except Exception:
+            pass
+    results["daily_pnl"] = pnl_data
+
+    # Detect any account approaching daily loss limit
+    pnl_warnings: list[str] = []
+    for acct, info in (pnl_data.items() if isinstance(pnl_data, dict) else []):
+        if isinstance(info, dict):
+            remaining = info.get("remaining_loss_budget", info.get("budget_remaining"))
+            if remaining is not None and float(remaining) < 300:
+                pnl_warnings.append(f"{acct}: ${remaining:.0f} budget remaining")
+    checklist["daily_loss_budget"] = (
+        f"WARN — low budget: {'; '.join(pnl_warnings)}" if pnl_warnings else "PASS"
+    )
+
+    overall_ready = all(
+        v.startswith("PASS") or v.startswith("SKIP") or v.startswith("WARN")
+        for v in checklist.values()
+        if not v.startswith("UNKNOWN")
+    ) and relay_ok
+
+    return _json({
+        "overall_ready": overall_ready,
+        "checklist": checklist,
+        "relay": results.get("relay"),
+        "engine_paused": results.get("engine_paused"),
+        "strategies": results.get("strategies"),
+        "positions": results.get("positions"),
+        "daily_pnl": results.get("daily_pnl"),
+        "sources": {
+            "relay_url": relay or "not set",
+            "forge_console_url": forge or "not set",
+            "state_dir": str(_state_dir() or "not found"),
+        },
+    })
+
+
+@mcp.tool(
+    name="tp_eval_status",
+    annotations={
+        "title": "Eval Account Progress",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def tp_eval_status() -> str:
+    """Check eval account progress — P&L vs profit target, distance to drawdown limits.
+
+    Reads from relay daily P&L state and account config. Shows how far each
+    eval-type account is from hitting the profit target or triggering a loss limit.
+
+    Useful for: daily session planning, deciding whether to run aggressive or
+    conservative sizing, and determining readiness to pass the eval.
+
+    Returns:
+        JSON with per-account eval progress:
+        - account_type: eval / standard / funded
+        - pnl_today: estimated P&L today
+        - profit_target: eval pass threshold (None if not an eval account)
+        - target_remaining: dollars left to hit the target
+        - daily_loss_limit: max loss before account is breached
+        - daily_loss_remaining: budget left today
+        - trailing_dd_remaining: distance to trailing drawdown limit
+        - status: on_track / at_risk / near_target / target_hit
+    """
+    cfg = _load_config()
+    accounts = cfg.get("accounts", {})
+
+    # Get P&L state
+    pnl_data: dict[str, object] = {}
+    pnl_path = _daily_pnl_path()
+    if pnl_path and pnl_path.exists():
+        try:
+            pnl_data = json.loads(pnl_path.read_text())
+        except Exception:
+            pass
+
+    relay = _relay_url()
+    if not pnl_data and relay:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                r = await client.get(f"{relay}/health", headers=_relay_auth_headers())
+                if r.status_code == 200:
+                    h = r.json()
+                    pnl_data = h.get("daily_pnl", h.get("risk", {}))
+        except Exception:
+            pass
+
+    eval_accounts: list[dict[str, object]] = []
+    for acct_id, acct in accounts.items():
+        acct_type = acct.get("type", "unknown")
+        profit_target = acct.get("profit_target")
+        max_daily_loss = acct.get("max_daily_loss", 0)
+        trailing_dd = acct.get("trailing_dd", 0)
+        trailing_dd_buffer = acct.get("trailing_dd_buffer", 0)
+
+        pnl_info = pnl_data.get(acct_id, {}) if isinstance(pnl_data, dict) else {}
+        pnl_today = float(pnl_info.get("pnl_today", 0)) if isinstance(pnl_info, dict) else 0.0
+        remaining_budget = float(pnl_info.get("remaining_loss_budget", max_daily_loss)) if isinstance(pnl_info, dict) else float(max_daily_loss)
+
+        target_remaining = (float(profit_target) - pnl_today) if profit_target else None
+
+        if profit_target and pnl_today >= float(profit_target):
+            status = "TARGET_HIT"
+        elif remaining_budget < float(max_daily_loss) * 0.2:
+            status = "AT_RISK"
+        elif profit_target and target_remaining is not None and target_remaining < float(profit_target) * 0.2:
+            status = "NEAR_TARGET"
+        else:
+            status = "ON_TRACK"
+
+        eval_accounts.append({
+            "account_id": acct_id,
+            "name": acct.get("name", acct_id),
+            "account_type": acct_type,
+            "pnl_today": round(pnl_today, 2),
+            "profit_target": profit_target,
+            "target_remaining": round(target_remaining, 2) if target_remaining is not None else None,
+            "daily_loss_limit": max_daily_loss,
+            "daily_loss_remaining": round(remaining_budget, 2),
+            "trailing_dd_limit": trailing_dd,
+            "trailing_dd_buffer": trailing_dd_buffer,
+            "status": status,
+        })
+
+    return _json({
+        "accounts": eval_accounts,
+        "note": (
+            "P&L values are relay estimates from signal tracking — not confirmed broker fills. "
+            "Always verify against your TradersPost / broker dashboard before passing judgment on target."
+        ),
+    })
+
+
+@mcp.tool(
+    name="tp_flatten_all",
+    annotations={
+        "title": "Emergency Flatten — All Positions",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
+async def tp_flatten_all() -> str:
+    """Send EXIT signals to all open positions immediately.
+
+    DESTRUCTIVE — sends live exit signals that will close real positions.
+    Use only in emergencies: approaching drawdown limit, system malfunction,
+    or intentional session end.
+
+    Targets Forge console (/api/control/flatten-all) first, then relay.
+    Auth: CONSOLE_TOKEN (forge) or CONTROL_SECRET (relay).
+
+    Returns:
+        JSON with exits sent per strategy and any errors.
+    """
+    return await _post_control("/api/control/flatten-all", action_label="flatten_all")
+
+
+@mcp.tool(
+    name="tp_flatten_strategy",
+    annotations={
+        "title": "Flatten Single Strategy Position",
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
+async def tp_flatten_strategy(strategy_id: str) -> str:
+    """Send an EXIT signal for a single strategy's open position.
+
+    DESTRUCTIVE — sends a live exit signal to close the position for this strategy only.
+
+    Args:
+        strategy_id: Strategy identifier (e.g. 'coord_mnq_gmr', 'sil_crusher').
+                     Use tp_list_strategies to see valid IDs.
+
+    Returns:
+        JSON with exit send result and any errors.
+    """
+    # Basic sanitization — strategy IDs are alphanumeric + underscores only
+    import re
+    if not re.match(r"^[a-z0-9_]{1,80}$", strategy_id):
+        return _json({"error": "invalid_strategy_id", "detail": "Strategy ID must match [a-z0-9_]{1,80}"})
+    return await _post_control(f"/api/control/flatten/{strategy_id}", action_label=f"flatten_{strategy_id}")
+
+
+@mcp.tool(
+    name="tp_pause_engine",
+    annotations={
+        "title": "Pause Trading Engine (Block New Entries)",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def tp_pause_engine() -> str:
+    """Pause the trading engine — blocks all new entry signals. Exits still fire.
+
+    Use when: you want to stop taking new positions without closing existing ones,
+    ahead of a high-impact news event, or when you need time to review P&L.
+
+    EXITS ARE SACRED — pausing does not block exit signals.
+
+    Use tp_resume_engine to re-enable entries.
+
+    Returns:
+        JSON confirming the pause was applied.
+    """
+    return await _post_control("/api/control/pause", action_label="pause_engine")
+
+
+@mcp.tool(
+    name="tp_resume_engine",
+    annotations={
+        "title": "Resume Trading Engine (Re-enable Entries)",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def tp_resume_engine() -> str:
+    """Resume the trading engine after a pause — re-enables new entry signals.
+
+    Use after tp_pause_engine once you are ready to allow new positions.
+    Check tp_system_status first to confirm the system is healthy before resuming.
+
+    Returns:
+        JSON confirming the engine was resumed.
+    """
+    return await _post_control("/api/control/resume", action_label="resume_engine")
 
 
 # ---------------------------------------------------------------------------
