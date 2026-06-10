@@ -44,24 +44,42 @@ Environment variables:
     TP_WEBHOOK_*           TradersPost webhook URLs — one per strategy (required for trading).
                            In relay mode, strategy webhook_ref fields name these vars.
                            In standalone mode, set TP_WEBHOOK_<STRATEGY> directly.
-    RELAY_URL              URL of the running relay for health checks (optional).
-                           Example: https://relay.themostboringdomain.app
+    RELAY_URL             Base URL of the running relay for health checks (optional).
+                           Example: https://<RELAY_HOST>  (set <RELAY_HOST> to your own host).
+    CONTROL_SECRET        Sent as the X-Control-Secret header on all relay API calls.
+    FORGE_CONSOLE_URL     Trident Forge console base URL for control endpoints (optional).
+    CONSOLE_TOKEN         Sent as the X-Console-Token header on Forge console calls.
+    TP_ATTEMPT_LOG        Path to the signal-attempt JSONL audit log.
+                           Default: ~/.traderspost-mcp/signal_attempts.jsonl
+    TP_DEDUP_WINDOW_SEC   Seconds within which an identical LIVE ENTRY is refused as a
+                           duplicate. Default: 30. Exits are never deduplicated.
+
+Response envelope (every tool):
+    Success: {"ok": true,  "data": <result>, ...}
+    Failure: {"ok": false, "code": "<machine_code>", "detail": "<human readable>", ...}
+    `ok` reflects SEMANTIC success, NOT the HTTP status. A TradersPost HTTP 200 with
+    body.success=false is a REJECTION and returns ok=false.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 import httpx
-import yaml
 from mcp.server.fastmcp import FastMCP
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - yaml is a hard dep in practice
+    yaml = None  # type: ignore
 
 # ---------------------------------------------------------------------------
 # Bootstrap
@@ -90,9 +108,47 @@ logger = logging.getLogger(__name__)
 
 mcp = FastMCP("traderspost")
 
+
+# ---------------------------------------------------------------------------
+# Response envelope
+# ---------------------------------------------------------------------------
+#
+# ONE shape everywhere. `ok` is semantic (did the thing the caller wanted happen),
+# never a raw HTTP status. Errors always carry a machine `code` and a human `detail`.
+
+
+def _json(data: object) -> str:
+    return json.dumps(data, indent=2, default=str)
+
+
+def _ok(data: Any = None, **extra: Any) -> str:
+    out: dict[str, Any] = {"ok": True}
+    if data is not None:
+        out["data"] = data
+    out.update(extra)
+    return _json(out)
+
+
+def _err(code: str, detail: str, **extra: Any) -> str:
+    out: dict[str, Any] = {"ok": False, "code": code, "detail": detail}
+    out.update(extra)
+    return _json(out)
+
+
+def _validate_enum(field: str, value: str, allowed: set[str]) -> Optional[str]:
+    """Return an error-envelope string if value is not allowed, else None."""
+    if value not in allowed:
+        return _err(
+            "invalid_argument",
+            f"{field} must be one of {sorted(allowed)}, got '{value}'",
+        )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Path Resolution
 # ---------------------------------------------------------------------------
+
 
 def _relay_root() -> Path | None:
     """Return the relay installation root, or None in standalone mode."""
@@ -108,8 +164,10 @@ def _account_config_path() -> Path | None:
     root = _relay_root()
     if root is None:
         return None
-    # Check both root and config/ subdirectory
-    for candidate in [root / "account_config.yaml", root / "config" / "account_config.yaml"]:
+    for candidate in [
+        root / "account_config.yaml",
+        root / "config" / "account_config.yaml",
+    ]:
         if candidate.exists():
             return candidate
     return None
@@ -145,34 +203,195 @@ def _daily_pnl_path() -> Path | None:
     return p if p.exists() else None
 
 
-# Resolved at call-time so dynamic env injection works in all MCP runner setups.
+# ---------------------------------------------------------------------------
+# HTTP Transport Layer
+# ---------------------------------------------------------------------------
+#
+# ONE place that touches httpx. ONE timeout policy. ONE normalized result shape.
+# Per-backend clients (RelayClient / ForgeClient / WebhookClient) resolve their
+# base URL and auth headers from the environment AT CALL TIME (no module-load
+# surprises) and route every request through HTTPTransport.
+#
+# Tests substitute network behaviour by patching `HTTPTransport.request`
+# (or the module-level `_transport`). This is the single seam.
+
+# Transport result shape:
+#   {"transport_ok": bool,      # True iff an HTTP response was received (any status)
+#    "status_code": int | None, # HTTP status, or None on transport failure
+#    "body": Any,               # parsed JSON, or {"raw": "..."} if not JSON, or None
+#    "error": str | None,       # human detail when transport_ok is False
+#    "error_code": str | None}  # machine code: "timeout" | "request_failed" | ...
+
+
+class HTTPTransport:
+    """Single HTTP execution seam: one timeout policy, one normalized result."""
+
+    DEFAULT_TIMEOUT = 10.0
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        json_body: Any = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        t = self.DEFAULT_TIMEOUT if timeout is None else timeout
+        try:
+            async with httpx.AsyncClient(timeout=t) as client:
+                resp = await client.request(
+                    method, url, headers=headers or {}, json=json_body
+                )
+        except httpx.TimeoutException:
+            return {
+                "transport_ok": False,
+                "status_code": None,
+                "body": None,
+                "error": f"No response within {t}s",
+                "error_code": "timeout",
+            }
+        except httpx.RequestError as e:
+            return {
+                "transport_ok": False,
+                "status_code": None,
+                "body": None,
+                "error": str(e),
+                "error_code": "request_failed",
+            }
+        try:
+            body = resp.json()
+        except Exception:
+            body = {"raw": resp.text[:500]}
+        return {
+            "transport_ok": True,
+            "status_code": resp.status_code,
+            "body": body,
+            "error": None,
+            "error_code": None,
+        }
+
+
+_transport = HTTPTransport()
+
+
+class _BaseBackendClient:
+    """A backend with a base URL + auth headers resolved from env at call time."""
+
+    name = "backend"
+
+    def __init__(self, transport: HTTPTransport) -> None:
+        self._t = transport
+
+    def base_url(self) -> str:
+        raise NotImplementedError
+
+    def auth_headers(self) -> dict[str, str]:
+        return {}
+
+    def configured(self) -> bool:
+        return bool(self.base_url())
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        base = self.base_url()
+        if not base:
+            return {
+                "transport_ok": False,
+                "status_code": None,
+                "body": None,
+                "error": f"{self.name} base URL not configured",
+                "error_code": "not_configured",
+            }
+        return await self._t.request(
+            method,
+            base + path,
+            headers=self.auth_headers(),
+            json_body=json_body,
+            timeout=timeout,
+        )
+
+    async def get(self, path: str, *, timeout: float | None = None) -> dict[str, Any]:
+        return await self.request("GET", path, timeout=timeout)
+
+    async def post(
+        self, path: str, *, json_body: Any = None, timeout: float | None = None
+    ) -> dict[str, Any]:
+        return await self.request("POST", path, json_body=json_body, timeout=timeout)
+
+
+class RelayClient(_BaseBackendClient):
+    """prop_futures_relay HTTP API (RELAY_URL + X-Control-Secret header)."""
+
+    name = "relay"
+
+    def base_url(self) -> str:
+        return os.environ.get("RELAY_URL", "")
+
+    def auth_headers(self) -> dict[str, str]:
+        secret = os.environ.get("CONTROL_SECRET", "")
+        return {"X-Control-Secret": secret} if secret else {}
+
+
+class ForgeClient(_BaseBackendClient):
+    """Trident Forge console API (FORGE_CONSOLE_URL + X-Console-Token header)."""
+
+    name = "forge"
+
+    def base_url(self) -> str:
+        return os.environ.get("FORGE_CONSOLE_URL", "")
+
+    def auth_headers(self) -> dict[str, str]:
+        token = os.environ.get("CONSOLE_TOKEN", "")
+        return {"X-Console-Token": token} if token else {}
+
+
+class WebhookClient:
+    """Fires TradersPost webhook signals.
+
+    The webhook URL itself is the capability token, so no extra auth header is
+    added. The URL is never logged or returned to the caller.
+    """
+
+    name = "webhook"
+
+    def __init__(self, transport: HTTPTransport) -> None:
+        self._t = transport
+
+    async def send(
+        self, url: str, payload: dict[str, Any], *, timeout: float = 15.0
+    ) -> dict[str, Any]:
+        return await self._t.request("POST", url, json_body=payload, timeout=timeout)
+
+
+relay_client = RelayClient(_transport)
+forge_client = ForgeClient(_transport)
+webhook_client = WebhookClient(_transport)
+
+
 def _relay_url() -> str:
-    return os.environ.get("RELAY_URL", "")
-
-
-def _relay_auth_headers() -> dict[str, str]:
-    secret = os.environ.get("CONTROL_SECRET", "")
-    return {"X-Control-Secret": secret} if secret else {}
+    return relay_client.base_url()
 
 
 def _forge_console_url() -> str:
-    """Return Trident Forge console URL (e.g. http://localhost:8090) if configured."""
-    return os.environ.get("FORGE_CONSOLE_URL", "")
-
-
-def _forge_auth_headers() -> dict[str, str]:
-    token = os.environ.get("CONSOLE_TOKEN", "")
-    return {"X-Console-Token": token} if token else {}
+    return forge_client.base_url()
 
 
 # ---------------------------------------------------------------------------
 # Config I/O
 # ---------------------------------------------------------------------------
 
+
 def _load_config() -> dict[str, Any]:
     """Load account_config.yaml. Returns empty dict if not available."""
     path = _account_config_path()
-    if path is None:
+    if path is None or yaml is None:
         return {}
     try:
         with open(path) as f:
@@ -185,7 +404,7 @@ def _load_config() -> dict[str, Any]:
 def _save_config(cfg: dict[str, Any]) -> None:
     """Write config back to account_config.yaml."""
     path = _account_config_path()
-    if path is None:
+    if path is None or yaml is None:
         raise RuntimeError(
             "No account_config.yaml found. Set RELAY_DIR to a valid prop_futures_relay installation."
         )
@@ -193,137 +412,114 @@ def _save_config(cfg: dict[str, Any]) -> None:
         yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
 
 
-def _json(data: object) -> str:
-    return json.dumps(data, indent=2, default=str)
-
-
 # ---------------------------------------------------------------------------
-# Pydantic Input Models
+# Replay-safety primitives (used by tp_send_signal)
 # ---------------------------------------------------------------------------
+#
+# EXITS ARE SACRED. The duplicate guard below applies to LIVE ENTRY signals only
+# (buy / sell). Exit and cancel actions are NEVER deduplicated and NEVER blocked
+# by these helpers.
 
-class SendSignalInput(BaseModel):
-    """Input for sending a trade signal to TradersPost."""
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-
-    strategy: str = Field(
-        ...,
-        description=(
-            "Strategy key from account_config.yaml — e.g. 'sil_crusher_tradovate_44942793'. "
-            "Use tp_list_strategies to see valid names. "
-            "In standalone mode, this becomes the env var suffix: TP_WEBHOOK_<STRATEGY>."
-        ),
-        min_length=1,
-        max_length=100,
-    )
-    ticker: str = Field(
-        ...,
-        description="Instrument ticker — e.g. 'MNQ', 'SIL', 'MGC', 'ES'",
-        min_length=1,
-        max_length=20,
-    )
-    action: str = Field(
-        ...,
-        description="Signal action: 'buy', 'sell', 'exit', 'cancel'",
-    )
-    quantity: int = Field(
-        default=1,
-        description="Number of contracts (default: 1)",
-        ge=1,
-        le=50,
-    )
-    sentiment: Optional[str] = Field(
-        default=None,
-        description="Signal sentiment: 'bullish', 'bearish', or 'flat'",
-    )
-    order_type: Optional[str] = Field(
-        default=None,
-        description="Order type: 'market', 'limit', 'stop'",
-    )
-    take_profit: Optional[float] = Field(
-        default=None,
-        description="Take profit price level (optional)",
-        gt=0,
-    )
-    stop_loss: Optional[float] = Field(
-        default=None,
-        description="Stop loss price level (optional)",
-        gt=0,
-    )
-    test: bool = Field(
-        default=False,
-        description=(
-            "If True, sends a dry-run signal to TradersPost. "
-            "Returns the trade plan without executing orders. STRONGLY recommended before live use."
-        ),
-    )
-
-    @field_validator("action")
-    @classmethod
-    def validate_action(cls, v: str) -> str:
-        allowed = {"buy", "sell", "exit", "cancel"}
-        v = v.lower()
-        if v not in allowed:
-            raise ValueError(f"action must be one of {sorted(allowed)}, got '{v}'")
-        return v
-
-    @field_validator("sentiment")
-    @classmethod
-    def validate_sentiment(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        allowed = {"bullish", "bearish", "flat"}
-        v = v.lower()
-        if v not in allowed:
-            raise ValueError(f"sentiment must be one of {sorted(allowed)}, got '{v}'")
-        return v
-
-    @field_validator("order_type")
-    @classmethod
-    def validate_order_type(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        allowed = {"market", "limit", "stop"}
-        v = v.lower()
-        if v not in allowed:
-            raise ValueError(f"order_type must be one of {sorted(allowed)}, got '{v}'")
-        return v
+ENTRY_ACTIONS = {"buy", "sell"}
+EXIT_ACTIONS = {"exit", "cancel"}
+ALL_ACTIONS = ENTRY_ACTIONS | EXIT_ACTIONS
 
 
-class GetTradesInput(BaseModel):
-    """Input for querying recent trades."""
-    model_config = ConfigDict(extra="forbid")
-
-    limit: int = Field(default=20, description="Max records to return (1-100)", ge=1, le=100)
-    strategy: Optional[str] = Field(default=None, description="Filter by strategy name (optional)")
-    account_id: Optional[str] = Field(default=None, description="Filter by account ID (optional)")
-    days: Optional[int] = Field(default=None, description="Lookback window in days (optional)", ge=1, le=365)
+def _is_entry_action(action: str) -> bool:
+    return action.lower() in ENTRY_ACTIONS
 
 
-class GetStatsInput(BaseModel):
-    """Input for trade statistics."""
-    model_config = ConfigDict(extra="forbid")
-
-    strategy: Optional[str] = Field(default=None, description="Filter by strategy (optional)")
-    account_id: Optional[str] = Field(default=None, description="Filter by account ID (optional)")
-    days: int = Field(default=30, description="Lookback period in days", ge=1, le=365)
+def _attempt_log_path() -> Path:
+    override = os.environ.get("TP_ATTEMPT_LOG")
+    if override:
+        return Path(override)
+    return Path.home() / ".traderspost-mcp" / "signal_attempts.jsonl"
 
 
-class ToggleStrategyInput(BaseModel):
-    """Input for toggling a strategy on/off."""
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+def _dedup_window_sec() -> float:
+    try:
+        return float(os.environ.get("TP_DEDUP_WINDOW_SEC", "30"))
+    except (ValueError, TypeError):
+        return 30.0
 
-    strategy: str = Field(
-        ...,
-        description="Full strategy key from account_config.yaml — e.g. 'sil_crusher_tradovate_44942793'",
-        min_length=1,
-        max_length=100,
-    )
-    enabled: bool = Field(..., description="True to enable, False to disable")
+
+def _signal_hash(action: str, strategy: str, ticker: str, quantity: int) -> str:
+    raw = f"{action.lower()}|{strategy}|{ticker.upper()}|{quantity}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _write_attempt_log(record: dict[str, Any]) -> Optional[str]:
+    """Append a one-line JSON attempt record BEFORE the POST (the 'we tried' record).
+
+    Returns an error string if the write failed, else None. NEVER raises — but the
+    caller surfaces any failure as a warning rather than swallowing it. A logging
+    hiccup must never block a send (exits are sacred).
+    """
+    try:
+        path = _attempt_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(record, default=str) + "\n")
+        return None
+    except Exception as e:  # noqa: BLE001 - surfaced to caller, not swallowed
+        logger.warning("attempt_log_write_failed: %s", e)
+        return str(e)
+
+
+def _recent_live_entry_attempts(window_sec: float) -> list[dict[str, Any]]:
+    """Read attempt-log records that are LIVE ENTRY signals within window_sec.
+
+    Best-effort: on a missing/unreadable/corrupt log this returns [] (fail-open
+    for SENDING). The duplicate guard must never block a legitimate trade because
+    of a log read glitch; exits bypass this path entirely regardless.
+    """
+    path = _attempt_log_path()
+    if not path.exists():
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=window_sec)
+    out: list[dict[str, Any]] = []
+    try:
+        lines = path.read_text().splitlines()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("attempt_log_read_failed: %s", e)
+        return []
+    for line in lines[-1000:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if rec.get("intent") != "live":
+            continue
+        if str(rec.get("action", "")).lower() not in ENTRY_ACTIONS:
+            continue
+        ts = rec.get("timestamp")
+        if not ts:
+            continue
+        try:
+            rec_dt = datetime.fromisoformat(ts)
+        except (ValueError, TypeError):
+            continue
+        if rec_dt.tzinfo is None:
+            rec_dt = rec_dt.replace(tzinfo=timezone.utc)
+        if rec_dt >= cutoff:
+            out.append(rec)
+    return out
+
+
+def _find_duplicate(signal_hash: str, window_sec: float) -> Optional[dict[str, Any]]:
+    for rec in _recent_live_entry_attempts(window_sec):
+        if rec.get("signal_hash") == signal_hash:
+            return rec
+    return None
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _resolve_webhook_url(strategy_key: str, cfg: dict[str, Any]) -> str | None:
     """Look up the TradersPost webhook URL for a strategy.
@@ -342,17 +538,17 @@ def _resolve_webhook_url(strategy_key: str, cfg: dict[str, Any]) -> str | None:
             if url:
                 return url
 
-    # Standalone fallback: TP_WEBHOOK_<STRATEGY_UPPER>
     env_key = f"TP_WEBHOOK_{strategy_key.upper()}"
     url = os.environ.get(env_key, "")
     return url if url else None
 
 
-def _format_strategy_summary(key: str, s: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+def _format_strategy_summary(
+    key: str, s: dict[str, Any], cfg: dict[str, Any]
+) -> dict[str, Any]:
     """Format a strategy config entry for API output, masking webhook URLs."""
     webhook_ref = s.get("webhook_ref", "")
     has_webhook = bool(os.environ.get(webhook_ref, "")) if webhook_ref else False
-    # Also check standalone env var
     if not has_webhook:
         has_webhook = bool(os.environ.get(f"TP_WEBHOOK_{key.upper()}", ""))
     return {
@@ -397,7 +593,8 @@ def _read_state_files() -> dict[str, Any]:
         try:
             result[f.stem] = json.loads(f.read_text())
         except Exception:
-            pass
+            # A single malformed state file shouldn't blank the whole read; note it.
+            result[f.stem] = {"error": "unreadable_state_file"}
     return result
 
 
@@ -428,16 +625,51 @@ def _build_where_clause(
 
 
 def _mode_note() -> str:
-    """Return a note about the current operating mode."""
     root = _relay_root()
     if root:
         return f"relay_mode (RELAY_DIR={root})"
     return "standalone_mode (set RELAY_DIR for full config access)"
 
 
+def _relay_read_error(res: dict[str, Any], *, what: str) -> Optional[str]:
+    """If a relay GET result is a genuine failure, return a LOUD error envelope.
+
+    Distinguishes (a) transport failure, (b) 401/403 auth failure — the exact bug
+    that once masqueraded as "all flat" — and (c) other non-200s, from a clean read.
+    Returns None when the response is a usable 200.
+    """
+    if not res["transport_ok"]:
+        if res["error_code"] == "not_configured":
+            return None  # caller handles "not configured" as a non-error state
+        return _err(
+            res["error_code"] or "relay_unreachable",
+            f"Relay API unreachable while reading {what}: {res['error']}",
+            source="relay_api",
+        )
+    status = res["status_code"]
+    if status in (401, 403):
+        return _err(
+            "relay_auth_failed",
+            f"Relay returned HTTP {status} reading {what}. CONTROL_SECRET is missing or "
+            f"incorrect — this is an AUTH FAILURE, not an empty/flat result.",
+            http_status=status,
+            source="relay_api",
+        )
+    if status != 200:
+        return _err(
+            "relay_error",
+            f"Relay returned HTTP {status} reading {what}.",
+            http_status=status,
+            source="relay_api",
+            response=res["body"],
+        )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Tools — Strategy Management
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool(
     name="tp_list_strategies",
@@ -450,45 +682,41 @@ def _mode_note() -> str:
     },
 )
 async def tp_list_strategies() -> str:
-    """List all configured strategies with their status, ticker, account, and webhook configuration.
+    """List all configured strategies with status, ticker, account, and webhook config.
 
-    In relay mode (RELAY_DIR set): reads account_config.yaml for full strategy details.
-    In standalone mode: returns empty list with a note to set RELAY_DIR.
+    In relay mode (RELAY_DIR set): reads account_config.yaml for full details.
+    In standalone mode: returns an empty list with a note to set RELAY_DIR.
+    Webhook URL values are never exposed — only webhook_configured: bool.
 
-    Shows whether each strategy's webhook URL is set in the environment (webhook_configured).
-    Does NOT expose the actual webhook URL values.
-
-    Returns:
-        JSON with list of strategies and their key config fields:
-        - key: strategy identifier used in other tools
-        - description: human-readable description
-        - ticker: instrument (MNQ, SIL, MGC, ES, etc.)
-        - account_id: broker account number
-        - default_quantity: contract count
-        - enabled: whether strategy accepts signals
-        - status: LIVE / DISABLED / etc.
-        - webhook_ref: env var name that holds the URL
-        - webhook_configured: True if the env var is set
+    Returns (envelope):
+        {"ok": true, "data": {"mode", "strategies": [...], "total", "accounts", "aliases"}}
     """
     cfg = _load_config()
     strategies = cfg.get("strategies", {})
     result = [_format_strategy_summary(k, v, cfg) for k, v in strategies.items()]
     accounts = cfg.get("accounts", {})
     aliases = cfg.get("aliases", {})
-    return _json({
-        "mode": _mode_note(),
-        "strategies": result,
-        "total": len(result),
-        "accounts": {
-            aid: {"name": a.get("name", ""), "equity": a.get("equity", 0), "status": a.get("status", "")}
-            for aid, a in accounts.items()
+    return _ok(
+        {
+            "mode": _mode_note(),
+            "strategies": result,
+            "total": len(result),
+            "accounts": {
+                aid: {
+                    "name": a.get("name", ""),
+                    "equity": a.get("equity", 0),
+                    "status": a.get("status", ""),
+                }
+                for aid, a in accounts.items()
+            },
+            "aliases": aliases,
         },
-        "aliases": aliases,
-        "note": (
-            None if _relay_root()
+        note=(
+            None
+            if _relay_root()
             else "Set RELAY_DIR env var to point to your prop_futures_relay installation for full strategy config."
         ),
-    })
+    )
 
 
 @mcp.tool(
@@ -501,37 +729,41 @@ async def tp_list_strategies() -> str:
         "openWorldHint": False,
     },
 )
-async def tp_get_strategy(strategy: str) -> str:
+async def tp_get_strategy(
+    strategy: Annotated[
+        str,
+        Field(
+            description="Strategy key (e.g. 'sil_crusher_tradovate_44942793'). Use tp_list_strategies to find keys.",
+            min_length=1,
+            max_length=100,
+        ),
+    ],
+) -> str:
     """Get full configuration for a specific strategy.
 
-    Args:
-        strategy: Strategy key (e.g. 'sil_crusher_tradovate_44942793'). Use tp_list_strategies to find keys.
-
-    Returns:
-        JSON with strategy config, account info, session window, and webhook status.
-        The actual webhook URL is never exposed — only whether it's configured.
-
-    Examples:
-        - tp_get_strategy("sil_crusher_tradovate_44942793")
-        - tp_get_strategy("coord_mnq_gmr_tradovate_44942793")
+    Returns (envelope):
+        {"ok": true, "data": {strategy config, account_config, session_window?}}
+        {"ok": false, "code": "no_config" | "strategy_not_found", "detail": ...}
     """
     cfg = _load_config()
     if not cfg:
-        return _json({
-            "error": "no_config",
-            "detail": "Set RELAY_DIR to your prop_futures_relay installation to use strategy management tools.",
-        })
+        return _err(
+            "no_config",
+            "Set RELAY_DIR to your prop_futures_relay installation to use strategy management tools.",
+        )
 
     strategies = cfg.get("strategies", {})
     strategy_key = cfg.get("aliases", {}).get(strategy, strategy)
     s = strategies.get(strategy_key)
     if s is None:
-        return _json({"error": f"Strategy '{strategy}' not found. Use tp_list_strategies to see valid keys."})
+        return _err(
+            "strategy_not_found",
+            f"Strategy '{strategy}' not found. Use tp_list_strategies to see valid keys.",
+        )
 
     account_id = s.get("accountId", "")
     account_cfg = cfg.get("accounts", {}).get(account_id, {})
-    session_key = f"{strategy_key}"
-    session = cfg.get("session_windows", {}).get(session_key)
+    session = cfg.get("session_windows", {}).get(strategy_key)
 
     result = _format_strategy_summary(strategy_key, s, cfg)
     result["account_config"] = {
@@ -543,7 +775,7 @@ async def tp_get_strategy(strategy: str) -> str:
     }
     if session:
         result["session_window"] = session
-    return _json(result)
+    return _ok(result)
 
 
 @mcp.tool(
@@ -556,56 +788,60 @@ async def tp_get_strategy(strategy: str) -> str:
         "openWorldHint": False,
     },
 )
-async def tp_toggle_strategy(params: ToggleStrategyInput) -> str:
+async def tp_toggle_strategy(
+    strategy: Annotated[
+        str,
+        Field(
+            description="Full strategy key (e.g. 'sil_crusher_tradovate_44942793').",
+            min_length=1,
+            max_length=100,
+        ),
+    ],
+    enabled: Annotated[bool, Field(description="True to enable, False to disable.")],
+) -> str:
     """Enable or disable a strategy in account_config.yaml.
 
-    This modifies the local account_config.yaml. The relay must be restarted
-    (or the config reloaded) for the change to take effect on the VPS.
+    Modifies local config only — restart/redeploy the relay for the change to take
+    effect on the VPS.
 
-    Requires RELAY_DIR to be set — cannot modify config in standalone mode.
-
-    Args:
-        params.strategy: Full strategy key (e.g. 'sil_crusher_tradovate_44942793')
-        params.enabled: True to enable, False to disable
-
-    Returns:
-        JSON confirming the change with previous and new state.
-
-    WARNING: Does NOT affect the running relay process — deploy to VPS separately.
+    Returns (envelope):
+        {"ok": true, "data": {"strategy", "previous_enabled", "new_enabled"}}
+        {"ok": false, "code": "no_config" | "strategy_not_found" | "save_failed", "detail": ...}
     """
     cfg = _load_config()
     if not cfg:
-        return _json({
-            "error": "no_config",
-            "detail": "Set RELAY_DIR to your prop_futures_relay installation to use strategy management tools.",
-        })
+        return _err(
+            "no_config",
+            "Set RELAY_DIR to your prop_futures_relay installation to use strategy management tools.",
+        )
 
     strategies = cfg.get("strategies", {})
-    strategy_key = cfg.get("aliases", {}).get(params.strategy, params.strategy)
+    strategy_key = cfg.get("aliases", {}).get(strategy, strategy)
     if strategy_key not in strategies:
-        return _json({"error": f"Strategy '{params.strategy}' not found. Use tp_list_strategies to see valid keys."})
+        return _err(
+            "strategy_not_found",
+            f"Strategy '{strategy}' not found. Use tp_list_strategies to see valid keys.",
+        )
 
     prev = strategies[strategy_key].get("enabled", True)
-    strategies[strategy_key]["enabled"] = params.enabled
+    strategies[strategy_key]["enabled"] = enabled
     cfg["strategies"] = strategies
 
     try:
         _save_config(cfg)
     except Exception as e:
-        return _json({"error": f"Failed to save config: {e}"})
+        return _err("save_failed", f"Failed to save config: {e}")
 
-    return _json({
-        "ok": True,
-        "strategy": strategy_key,
-        "previous_enabled": prev,
-        "new_enabled": params.enabled,
-        "note": "account_config.yaml updated locally. Restart relay or deploy to VPS for changes to take effect.",
-    })
+    return _ok(
+        {"strategy": strategy_key, "previous_enabled": prev, "new_enabled": enabled},
+        note="account_config.yaml updated locally. Restart relay or deploy to VPS for changes to take effect.",
+    )
 
 
 # ---------------------------------------------------------------------------
 # Tools — Signal Submission
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool(
     name="tp_send_signal",
@@ -617,121 +853,298 @@ async def tp_toggle_strategy(params: ToggleStrategyInput) -> str:
         "openWorldHint": True,
     },
 )
-async def tp_send_signal(params: SendSignalInput) -> str:
-    """Send a trade signal directly to a TradersPost webhook URL.
+async def tp_send_signal(
+    strategy: Annotated[
+        str,
+        Field(
+            description=(
+                "Strategy key from account_config.yaml (e.g. 'sil_crusher_tradovate_44942793'). "
+                "In standalone mode this becomes the env var suffix: TP_WEBHOOK_<STRATEGY>."
+            ),
+            min_length=1,
+            max_length=100,
+        ),
+    ],
+    ticker: Annotated[
+        str,
+        Field(
+            description="Instrument ticker — e.g. 'MNQ', 'SIL', 'MGC', 'ES'.",
+            min_length=1,
+            max_length=20,
+        ),
+    ],
+    action: Annotated[
+        str,
+        Field(
+            description="Signal action: 'buy', 'sell' (entries), 'exit', 'cancel' (exits)."
+        ),
+    ],
+    quantity: Annotated[
+        int, Field(description="Number of contracts (default 1).", ge=1, le=50)
+    ] = 1,
+    sentiment: Annotated[
+        Optional[str], Field(description="'bullish', 'bearish', or 'flat' (optional).")
+    ] = None,
+    order_type: Annotated[
+        Optional[str], Field(description="'market', 'limit', or 'stop' (optional).")
+    ] = None,
+    take_profit: Annotated[
+        Optional[float], Field(description="Take profit price (optional).", gt=0)
+    ] = None,
+    stop_loss: Annotated[
+        Optional[float], Field(description="Stop loss price (optional).", gt=0)
+    ] = None,
+    live: Annotated[
+        bool,
+        Field(
+            description=(
+                "Gate for REAL execution. MUST be explicitly True to place a live order. "
+                "Default False = dry-run preview only (TradersPost returns the trade plan, "
+                "no order is placed)."
+            ),
+        ),
+    ] = False,
+    test: Annotated[
+        Optional[bool],
+        Field(
+            description=(
+                "Explicit dry-run override. Default (unset) = dry-run unless live=True. "
+                "If set True, FORCES a dry-run even when live=True (safety wins)."
+            ),
+        ),
+    ] = None,
+) -> str:
+    """Send a trade signal to a TradersPost webhook. SAFE BY DEFAULT (dry-run).
 
-    IMPORTANT: By default this sends LIVE signals that will execute real trades.
-    Always use test=True first to preview the trade plan without executing.
+    Execution gating:
+        - Default (no `live`): DRY-RUN. Sends test=true to TradersPost; no order placed.
+        - `live=True`: REAL order.
+        - `live=True, test=True`: still DRY-RUN (explicit test always wins).
 
-    The webhook URL is loaded from the environment variable named in the strategy's
-    'webhook_ref' field (relay mode) or TP_WEBHOOK_<STRATEGY_KEY> (standalone mode).
-    The URL is never logged or included in any response.
+    Replay safety (ENTRIES ONLY):
+        Every attempt is logged to a local JSONL file BEFORE the POST. An identical
+        LIVE ENTRY (same action+strategy+ticker+quantity) within TP_DEDUP_WINDOW_SEC
+        (default 30s) is REFUSED to prevent a timeout-retry duplicate live order.
 
-    Args:
-        params.strategy: Strategy key from account_config.yaml (or standalone env var suffix)
-        params.ticker: Instrument (e.g. 'MNQ', 'SIL', 'MGC', 'ES')
-        params.action: 'buy', 'sell', 'exit', or 'cancel'
-        params.quantity: Number of contracts (default: 1)
-        params.sentiment: 'bullish', 'bearish', or 'flat' (optional)
-        params.order_type: 'market', 'limit', or 'stop' (optional)
-        params.take_profit: Take profit price (optional)
-        params.stop_loss: Stop loss price (optional)
-        params.test: True for dry-run, False for live execution (default: False)
+    EXITS ARE SACRED:
+        'exit'/'cancel' are NEVER deduplicated and NEVER blocked by the disabled-strategy
+        check. A rejected exit always fails LOUD (ok=false) — it is never swallowed.
 
-    Returns:
-        JSON with TradersPost response including trade plan details.
-        The webhook URL is NOT included in the response.
+    Semantic success:
+        `ok` reflects whether TradersPost ACCEPTED the signal. An HTTP 200 with
+        body.success=false is a REJECTION → ok=false, code="rejected_by_traderspost".
 
-    Error conditions:
-        - "webhook_not_configured": env var for this strategy is not set
-        - "strategy_not_found": strategy key doesn't exist in config
-        - "strategy_disabled": strategy is currently disabled
-        - HTTP error from TradersPost
+    The webhook URL is loaded from the strategy's webhook_ref env var (relay mode) or
+    TP_WEBHOOK_<STRATEGY> (standalone). It is never logged or returned.
+
+    Returns (envelope):
+        {"ok": true,  "data": {"accepted": true, "traderspost_response": {...}},
+         "intent", "dry_run", "strategy", "signal_hash", "payload_sent", "warnings"?}
+        {"ok": false, "code": "...", "detail": "...", ...}
 
     Examples:
-        - Dry-run: tp_send_signal(strategy="sil_crusher_tradovate_44942793", ticker="SIL",
-            action="buy", quantity=1, test=True)
-        - Live exit: tp_send_signal(strategy="coord_mnq_gmr_tradovate_44942793", ticker="MNQ",
-            action="exit", quantity=5)
-        - Standalone: tp_send_signal(strategy="my_strategy", ticker="ES", action="buy",
-            quantity=1, test=True)  # requires TP_WEBHOOK_MY_STRATEGY env var
+        - Dry-run (default): tp_send_signal(strategy="sil_crusher_tradovate_44942793",
+            ticker="SIL", action="buy", quantity=1)
+        - Live entry: tp_send_signal(strategy="coord_mnq_gmr_tradovate_44942793",
+            ticker="MNQ", action="buy", quantity=1, live=True)
+        - Live exit (sacred): tp_send_signal(strategy="coord_mnq_gmr_tradovate_44942793",
+            ticker="MNQ", action="exit", quantity=5, live=True)
     """
+    action_l = action.lower()
+
+    # --- input validation (flat-arg enum checks) ---
+    err = _validate_enum("action", action_l, ALL_ACTIONS)
+    if err:
+        return err
+    if sentiment is not None:
+        err = _validate_enum(
+            "sentiment", sentiment.lower(), {"bullish", "bearish", "flat"}
+        )
+        if err:
+            return err
+        sentiment = sentiment.lower()
+    if order_type is not None:
+        err = _validate_enum(
+            "order_type", order_type.lower(), {"market", "limit", "stop"}
+        )
+        if err:
+            return err
+        order_type = order_type.lower()
+
+    is_entry = action_l in ENTRY_ACTIONS  # buy/sell — subject to the duplicate guard
+    is_exit = action_l in EXIT_ACTIONS  # exit/cancel — SACRED, never blocked
+
     cfg = _load_config()
     strategies = cfg.get("strategies", {})
-
-    strategy_key = cfg.get("aliases", {}).get(params.strategy, params.strategy)
+    strategy_key = cfg.get("aliases", {}).get(strategy, strategy)
     s = strategies.get(strategy_key)
 
-    # In relay mode, check if strategy exists and is enabled
     if cfg and s is None:
-        return _json({"error": "strategy_not_found", "detail": f"'{params.strategy}' not in account_config.yaml"})
+        return _err(
+            "strategy_not_found",
+            f"'{strategy}' not in account_config.yaml. Use tp_list_strategies to see valid keys.",
+        )
 
+    # Disabled-strategy block applies to ENTRIES ONLY. A disabled strategy may still
+    # hold a live position that must remain exitable — exits are sacred.
+    disabled_note: Optional[str] = None
     if s is not None and not s.get("enabled", True):
-        return _json({
-            "error": "strategy_disabled",
-            "detail": f"Strategy '{strategy_key}' is disabled. Use tp_toggle_strategy to enable it.",
-        })
+        if is_entry:
+            return _err(
+                "strategy_disabled",
+                f"Strategy '{strategy_key}' is disabled. Use tp_toggle_strategy to enable it.",
+            )
+        disabled_note = (
+            f"Strategy '{strategy_key}' is disabled, but the {action_l} signal is allowed "
+            f"to fire — exits are sacred."
+        )
 
     url = _resolve_webhook_url(strategy_key, cfg)
     if not url:
-        # Describe how to fix based on mode
         if _relay_root() and s:
             webhook_ref = s.get("webhook_ref", f"TP_WEBHOOK_{strategy_key.upper()}")
             detail = f"Env var '{webhook_ref}' is not set. Add it to your .env file."
         else:
             env_key = f"TP_WEBHOOK_{strategy_key.upper()}"
             detail = (
-                f"Env var '{env_key}' is not set. "
-                "In standalone mode, set TP_WEBHOOK_<STRATEGY_UPPER> to your TradersPost webhook URL."
+                f"Env var '{env_key}' is not set. In standalone mode, set "
+                f"TP_WEBHOOK_<STRATEGY_UPPER> to your TradersPost webhook URL."
             )
-        return _json({
-            "error": "webhook_not_configured",
-            "detail": detail,
-        })
+        return _err("webhook_not_configured", detail)
 
-    # Build TradersPost payload
-    payload: dict[str, Any] = {
-        "ticker": params.ticker.upper(),
-        "action": params.action,
-        "quantity": params.quantity,
+    # --- execution gating ---
+    # Dry-run unless live=True. An explicit test=True forces dry-run even if live=True.
+    is_dry_run = True if test is True else (not live)
+    intent = "test" if is_dry_run else "live"
+
+    sig_hash = _signal_hash(action_l, strategy_key, ticker, quantity)
+    warnings: list[str] = []
+    if disabled_note:
+        warnings.append(disabled_note)
+
+    # --- duplicate guard: LIVE ENTRIES ONLY. Exits/cancels skip this entirely. ---
+    if is_entry and not is_dry_run:
+        window = _dedup_window_sec()
+        dup = _find_duplicate(sig_hash, window)
+        if dup is not None:
+            return _err(
+                "duplicate_signal",
+                (
+                    f"An identical LIVE {action_l} for '{strategy_key}' {ticker.upper()} x{quantity} "
+                    f"was attempted within the last {window:.0f}s (signal_hash={sig_hash}). Refusing to "
+                    f"avoid a duplicate live order from a timeout-retry. If this is intentional, wait for "
+                    f"the {window:.0f}s window to pass or change the order."
+                ),
+                signal_hash=sig_hash,
+                first_attempt_at=dup.get("timestamp"),
+                dedup_window_sec=window,
+            )
+
+    # --- attempt log BEFORE the POST (the 'we tried' record) ---
+    attempt_record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "signal_hash": sig_hash,
+        "action": action_l,
+        "strategy": strategy_key,
+        "ticker": ticker.upper(),
+        "quantity": quantity,
+        "intent": intent,
     }
-    if params.sentiment:
-        payload["sentiment"] = params.sentiment
-    if params.order_type:
-        payload["orderType"] = params.order_type
-    if params.take_profit is not None:
-        payload["takeProfit"] = {"type": "price", "value": params.take_profit}
-    if params.stop_loss is not None:
-        payload["stopLoss"] = {"type": "price", "value": params.stop_loss}
-    if params.test:
+    log_err = _write_attempt_log(attempt_record)
+    if log_err:
+        # Surface loudly, but do NOT block the send — esp. an exit — on a log hiccup.
+        warnings.append(
+            f"attempt_log_unwritten: {log_err} — replay-audit/dedup is degraded for this send."
+        )
+
+    # --- relay-bypass warning (live only) ---
+    if not is_dry_run and (_relay_root() or relay_client.configured()):
+        warnings.append(
+            "direct_webhook_bypass: this LIVE signal was sent straight to the TradersPost webhook, "
+            "bypassing the relay's duplicate-signal rejection, risk engine, daily-loss tracker, and "
+            "position state machine. The relay will have NO record of this order. Prefer routing live "
+            "sends through the relay when it is available."
+        )
+
+    # --- build payload ---
+    payload: dict[str, Any] = {
+        "ticker": ticker.upper(),
+        "action": action_l,
+        "quantity": quantity,
+    }
+    if sentiment:
+        payload["sentiment"] = sentiment
+    if order_type:
+        payload["orderType"] = order_type
+    if take_profit is not None:
+        payload["takeProfit"] = {"type": "price", "value": take_profit}
+    if stop_loss is not None:
+        payload["stopLoss"] = {"type": "price", "value": stop_loss}
+    if is_dry_run:
         payload["test"] = True
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(url, json=payload)
-            status_code = resp.status_code
-            try:
-                body = resp.json()
-            except Exception:
-                body = {"raw": resp.text[:500]}
-    except httpx.TimeoutException:
-        return _json({"error": "timeout", "detail": "TradersPost did not respond within 15s"})
-    except httpx.RequestError as e:
-        return _json({"error": "request_failed", "detail": str(e)})
+    # --- POST (single transport seam) ---
+    res = await webhook_client.send(url, payload)
 
-    return _json({
-        "ok": status_code < 400,
-        "test_mode": params.test,
+    base: dict[str, Any] = {
+        "intent": intent,
+        "dry_run": is_dry_run,
         "strategy": strategy_key,
-        "http_status": status_code,
+        "signal_hash": sig_hash,
         "payload_sent": {k: v for k, v in payload.items() if k != "test"},
-        "traderspost_response": body,
-    })
+    }
+    if warnings:
+        base["warnings"] = warnings
+
+    # Transport failure (timeout / connection) — LOUD. Applies equally to exits.
+    if not res["transport_ok"]:
+        return _err(
+            res["error_code"] or "request_failed",
+            f"TradersPost webhook POST failed: {res['error']}",
+            **base,
+        )
+
+    status = res["status_code"]
+    body = res["body"]
+
+    # HTTP-level failure — LOUD.
+    if status is None or status >= 400:
+        return _err(
+            "http_error",
+            f"TradersPost returned HTTP {status}. The signal was NOT accepted.",
+            http_status=status,
+            accepted=False,
+            traderspost_response=body,
+            **base,
+        )
+
+    # HTTP 200 — parse body.success. 200 + success:false == REJECTED, not "sent ok".
+    accepted = True
+    if isinstance(body, dict) and "success" in body:
+        accepted = bool(body.get("success"))
+    if not accepted:
+        return _err(
+            "rejected_by_traderspost",
+            "TradersPost accepted the HTTP request but REJECTED the signal (success=false). "
+            "No order was placed for the rejected signal.",
+            http_status=status,
+            accepted=False,
+            traderspost_response=body,
+            **base,
+        )
+
+    return _ok(
+        {"accepted": True, "traderspost_response": body},
+        http_status=status,
+        accepted=True,
+        **base,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Tools — Trade History
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool(
     name="tp_get_recent_trades",
@@ -743,43 +1156,39 @@ async def tp_send_signal(params: SendSignalInput) -> str:
         "openWorldHint": False,
     },
 )
-async def tp_get_recent_trades(params: GetTradesInput) -> str:
+async def tp_get_recent_trades(
+    limit: Annotated[
+        int, Field(description="Max records to return (1-100).", ge=1, le=100)
+    ] = 20,
+    strategy: Annotated[
+        Optional[str], Field(description="Filter by strategy name (optional).")
+    ] = None,
+    account_id: Annotated[
+        Optional[str], Field(description="Filter by account ID (optional).")
+    ] = None,
+    days: Annotated[
+        Optional[int],
+        Field(description="Lookback window in days (optional).", ge=1, le=365),
+    ] = None,
+) -> str:
     """Query recent trade signals and TradersPost responses from local SQLite.
 
-    Reads the webhook_responses table in trading_system.db which logs every
-    signal sent to TradersPost along with the HTTP response.
+    Reads webhook_responses in trading_system.db. Requires RELAY_DIR.
 
-    Requires RELAY_DIR to point to a prop_futures_relay installation with a
-    trading_system.db file.
-
-    Args:
-        params.limit: Max records (1-100, default 20)
-        params.strategy: Filter by strategy name (optional)
-        params.account_id: Filter by account ID (optional)
-        params.days: Lookback window in days (optional)
-
-    Returns:
-        JSON with list of trade records including:
-        - sent_at: Timestamp
-        - strategy, symbol, action, quantity
-        - signal_price: Price when alert fired
-        - response_status: HTTP status from TradersPost
-        - success: Whether TradersPost accepted the signal
-        - tp_signal_id: TradersPost signal ID for tracking
-        - error_message: Any error details
+    Returns (envelope):
+        {"ok": true, "data": {"total_returned", "filters", "trades": [...]}}
+        {"ok": false, "code": "db_not_found", "detail": ...}
     """
     db = _db_path()
     if db is None:
-        return _json({
-            "error": "db_not_found",
-            "detail": (
-                "trading_system.db not found. "
-                "Set RELAY_DIR to your prop_futures_relay installation, or no signals have been sent yet."
-            ),
-        })
+        return _err(
+            "db_not_found",
+            "trading_system.db not found. Set RELAY_DIR to your prop_futures_relay installation, "
+            "or no signals have been sent yet.",
+        )
 
-    where, p = _build_where_clause(params.strategy, params.account_id, params.days)
-    p.append(params.limit)
+    where, p = _build_where_clause(strategy, account_id, days)
+    p.append(limit)
 
     rows = _db_query(
         f"""
@@ -793,19 +1202,16 @@ async def tp_get_recent_trades(params: GetTradesInput) -> str:
         """,
         tuple(p),
     )
-
     for r in rows:
         r["success"] = bool(r.get("success"))
 
-    return _json({
-        "total_returned": len(rows),
-        "filters": {
-            "strategy": params.strategy,
-            "account_id": params.account_id,
-            "days": params.days,
-        },
-        "trades": rows,
-    })
+    return _ok(
+        {
+            "total_returned": len(rows),
+            "filters": {"strategy": strategy, "account_id": account_id, "days": days},
+            "trades": rows,
+        }
+    )
 
 
 @mcp.tool(
@@ -818,47 +1224,56 @@ async def tp_get_recent_trades(params: GetTradesInput) -> str:
         "openWorldHint": False,
     },
 )
-async def tp_get_fills(params: GetTradesInput) -> str:
+async def tp_get_fills(
+    limit: Annotated[
+        int, Field(description="Max records to return (1-100).", ge=1, le=100)
+    ] = 20,
+    strategy: Annotated[
+        Optional[str], Field(description="Filter by strategy (optional).")
+    ] = None,
+    account_id: Annotated[
+        Optional[str], Field(description="Filter by account ID (optional).")
+    ] = None,
+    days: Annotated[
+        Optional[int],
+        Field(description="Lookback window in days (optional).", ge=1, le=365),
+    ] = None,
+) -> str:
     """Query actual fill data (execution prices, slippage) from local SQLite.
 
-    Reads the fills table which contains broker execution data imported via
-    TradersPost CSV export or direct fill recording.
+    Reads the fills table. Requires RELAY_DIR.
 
-    Requires RELAY_DIR to point to a prop_futures_relay installation.
-
-    Args:
-        params.limit: Max records (1-100, default 20)
-        params.strategy: Filter by strategy (optional)
-        params.account_id: Filter by account ID (optional)
-        params.days: Lookback window in days (optional)
-
-    Returns:
-        JSON with fill records including:
-        - signal_price: Price when alert fired
-        - fill_price: Actual broker execution price
-        - slippage_ticks: Ticks of slippage (positive = adverse)
-        - slippage_dollars: Dollar cost of slippage
+    Returns (envelope):
+        {"ok": true, "data": {"total_returned", "filters", "fills": [...]}}
     """
     db = _db_path()
     if db is None:
-        return _json({
-            "fills": [],
-            "note": "Set RELAY_DIR to your prop_futures_relay installation to access fill data.",
-        })
+        return _ok(
+            {
+                "total_returned": 0,
+                "filters": {
+                    "strategy": strategy,
+                    "account_id": account_id,
+                    "days": days,
+                },
+                "fills": [],
+            },
+            note="Set RELAY_DIR to your prop_futures_relay installation to access fill data.",
+        )
 
     where_parts: list[str] = []
     p: list[Any] = []
-    if params.strategy:
+    if strategy:
         where_parts.append("strategy = ?")
-        p.append(params.strategy)
-    if params.account_id:
+        p.append(strategy)
+    if account_id:
         where_parts.append("account_id = ?")
-        p.append(params.account_id)
-    if params.days:
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=params.days)).isoformat()
+        p.append(account_id)
+    if days:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         where_parts.append("fill_time >= ?")
         p.append(cutoff)
-    p.append(params.limit)
+    p.append(limit)
 
     where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
     rows = _db_query(
@@ -874,12 +1289,16 @@ async def tp_get_fills(params: GetTradesInput) -> str:
         tuple(p),
     )
 
-    return _json({
-        "total_returned": len(rows),
-        "filters": {"strategy": params.strategy, "account_id": params.account_id, "days": params.days},
-        "fills": rows,
-        "note": "Import TradersPost CSV with fill_tracker.py to populate this table." if not rows else None,
-    })
+    return _ok(
+        {
+            "total_returned": len(rows),
+            "filters": {"strategy": strategy, "account_id": account_id, "days": days},
+            "fills": rows,
+        },
+        note="Import TradersPost CSV with fill_tracker.py to populate this table."
+        if not rows
+        else None,
+    )
 
 
 @mcp.tool(
@@ -892,39 +1311,41 @@ async def tp_get_fills(params: GetTradesInput) -> str:
         "openWorldHint": False,
     },
 )
-async def tp_get_trade_stats(params: GetStatsInput) -> str:
+async def tp_get_trade_stats(
+    strategy: Annotated[
+        Optional[str], Field(description="Filter by strategy (optional).")
+    ] = None,
+    account_id: Annotated[
+        Optional[str], Field(description="Filter by account ID (optional).")
+    ] = None,
+    days: Annotated[
+        int, Field(description="Lookback period in days.", ge=1, le=365)
+    ] = 30,
+) -> str:
     """Aggregate trade statistics — signal success rate, fill slippage, per-strategy breakdown.
 
     Requires RELAY_DIR pointing to a relay installation with trading_system.db.
 
-    Args:
-        params.strategy: Filter by strategy (optional)
-        params.account_id: Filter by account ID (optional)
-        params.days: Lookback period in days (default 30)
-
-    Returns:
-        JSON with:
-        - webhook_stats: Signal delivery success/failure rate to TradersPost
-        - fill_stats: Slippage summary (avg ticks, dollar cost, adverse vs favorable)
-        - by_strategy: Per-strategy signal counts and success rates
-        - by_account: Per-account breakdown
+    Returns (envelope):
+        {"ok": true, "data": {"webhook_stats", "fill_stats", "by_strategy", "by_account"}}
+        {"ok": false, "code": "db_not_found", "detail": ...}
     """
     db = _db_path()
     if db is None:
-        return _json({
-            "error": "db_not_found",
-            "detail": "Set RELAY_DIR to your prop_futures_relay installation to access trade statistics.",
-        })
+        return _err(
+            "db_not_found",
+            "Set RELAY_DIR to your prop_futures_relay installation to access trade statistics.",
+        )
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=params.days)).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     extra_conds: list[str] = ["sent_at >= ?"]
     extra_params: list[Any] = [cutoff]
-    if params.strategy:
+    if strategy:
         extra_conds.append("strategy = ?")
-        extra_params.append(params.strategy)
-    if params.account_id:
+        extra_params.append(strategy)
+    if account_id:
         extra_conds.append("account_id = ?")
-        extra_params.append(params.account_id)
+        extra_params.append(account_id)
     where = "WHERE " + " AND ".join(extra_conds)
 
     webhook_rows = _db_query(
@@ -942,14 +1363,15 @@ async def tp_get_trade_stats(params: GetStatsInput) -> str:
         "total_signals": total,
         "successes": wh.get("successes", 0) or 0,
         "failures": wh.get("failures", 0) or 0,
-        "success_rate_pct": round((wh.get("successes", 0) or 0) / total * 100, 1) if total else None,
-        "period_days": params.days,
+        "success_rate_pct": round((wh.get("successes", 0) or 0) / total * 100, 1)
+        if total
+        else None,
+        "period_days": days,
     }
 
     by_strat = _db_query(
         f"""
-        SELECT strategy,
-               COUNT(*) as total,
+        SELECT strategy, COUNT(*) as total,
                SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes,
                MAX(sent_at) as last_signal
         FROM webhook_responses {where}
@@ -960,8 +1382,7 @@ async def tp_get_trade_stats(params: GetStatsInput) -> str:
 
     by_account = _db_query(
         f"""
-        SELECT account_id,
-               COUNT(*) as total,
+        SELECT account_id, COUNT(*) as total,
                SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes
         FROM webhook_responses {where}
         GROUP BY account_id ORDER BY total DESC
@@ -969,15 +1390,15 @@ async def tp_get_trade_stats(params: GetStatsInput) -> str:
         tuple(extra_params),
     )
 
-    # Use fill_time (not imported_at) to match the fills table schema
+    # Use fill_time (NOT imported_at) to match the fills table schema.
     fill_conds = ["fill_time >= ?"]
-    fill_params = [cutoff]
-    if params.strategy:
+    fill_params: list[Any] = [cutoff]
+    if strategy:
         fill_conds.append("strategy = ?")
-        fill_params.append(params.strategy)
-    if params.account_id:
+        fill_params.append(strategy)
+    if account_id:
         fill_conds.append("account_id = ?")
-        fill_params.append(params.account_id)
+        fill_params.append(account_id)
     fill_where = "WHERE " + " AND ".join(fill_conds)
 
     fill_rows = _db_query(
@@ -997,26 +1418,43 @@ async def tp_get_trade_stats(params: GetStatsInput) -> str:
     fill_total = fr.get("total", 0) or 0
     fill_stats = {
         "total_fills": fill_total,
-        "avg_slippage_ticks": round(fr.get("avg_ticks") or 0, 2) if fill_total else None,
-        "avg_slippage_dollars": round(fr.get("avg_dollars") or 0, 2) if fill_total else None,
-        "total_slippage_cost": round(fr.get("total_cost") or 0, 2) if fill_total else None,
-        "worst_adverse_ticks": round(fr.get("worst_adverse") or 0, 2) if fill_total else None,
-        "best_favorable_ticks": round(fr.get("best_favorable") or 0, 2) if fill_total else None,
-        "adverse_pct": round((fr.get("adverse_count") or 0) / fill_total * 100, 1) if fill_total else None,
-        "note": "Import TradersPost CSV via fill_tracker.py to populate fill data." if not fill_total else None,
+        "avg_slippage_ticks": round(fr.get("avg_ticks") or 0, 2)
+        if fill_total
+        else None,
+        "avg_slippage_dollars": round(fr.get("avg_dollars") or 0, 2)
+        if fill_total
+        else None,
+        "total_slippage_cost": round(fr.get("total_cost") or 0, 2)
+        if fill_total
+        else None,
+        "worst_adverse_ticks": round(fr.get("worst_adverse") or 0, 2)
+        if fill_total
+        else None,
+        "best_favorable_ticks": round(fr.get("best_favorable") or 0, 2)
+        if fill_total
+        else None,
+        "adverse_pct": round((fr.get("adverse_count") or 0) / fill_total * 100, 1)
+        if fill_total
+        else None,
+        "note": "Import TradersPost CSV via fill_tracker.py to populate fill data."
+        if not fill_total
+        else None,
     }
 
-    return _json({
-        "webhook_stats": webhook_stats,
-        "fill_stats": fill_stats,
-        "by_strategy": by_strat,
-        "by_account": by_account,
-    })
+    return _ok(
+        {
+            "webhook_stats": webhook_stats,
+            "fill_stats": fill_stats,
+            "by_strategy": by_strat,
+            "by_account": by_account,
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
 # Tools — Position State
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool(
     name="tp_get_positions",
@@ -1029,47 +1467,41 @@ async def tp_get_trade_stats(params: GetStatsInput) -> str:
     },
 )
 async def tp_get_positions() -> str:
-    """Get current position state from relay state JSON files or relay API.
+    """Get current position state from relay state JSON files or the relay API.
 
-    In relay mode (RELAY_DIR set): reads data/state/*.json files written by the
-    relay's state machine. These reflect what the relay believes each strategy holds.
+    In relay mode: reads data/state/*.json. Falls back to RELAY_URL/health/strategies.
 
-    Falls back to RELAY_URL/health/strategies if state files are not found.
+    A relay 401/403 is reported LOUD as an auth failure — NOT silently masqueraded
+    as "all flat" (the historical bug this fix closes).
 
-    Returns:
-        JSON with per-strategy position state including:
-        - state: FLAT / IN_POSITION / PENDING_ENTRY / PENDING_EXIT / HALTED
-        - entered_at: When position was entered
-        - direction: long or short
-        - entry_price: Price at entry
+    Returns (envelope):
+        {"ok": true, "data": {"source", "positions", "count"?}}
+        {"ok": false, "code": "relay_auth_failed" | "relay_unreachable" | "relay_error", "detail": ...}
     """
     state_files = _read_state_files()
+    if state_files:
+        return _ok(
+            {
+                "source": "state_files",
+                "positions": state_files,
+                "count": len(state_files),
+            }
+        )
 
-    if not state_files:
-        # Fall back to relay health endpoint if configured
-        relay = _relay_url()
-        if relay:
-            try:
-                async with httpx.AsyncClient(timeout=5.0) as client:
-                    resp = await client.get(f"{relay}/health/strategies", headers=_relay_auth_headers())
-                    if resp.status_code == 200:
-                        return _json({"source": "relay_api", "data": resp.json()})
-            except Exception:
-                pass
-
-        return _json({
-            "positions": {},
-            "note": (
-                "No state files found. Set RELAY_DIR to your relay installation, "
-                "or set RELAY_URL to reach the running relay API."
+    if not relay_client.configured():
+        return _ok(
+            {"source": None, "positions": {}},
+            note=(
+                "No state files found. Set RELAY_DIR to your relay installation, or set "
+                "RELAY_URL to reach the running relay API."
             ),
-        })
+        )
 
-    return _json({
-        "source": "state_files",
-        "positions": state_files,
-        "count": len(state_files),
-    })
+    res = await relay_client.get("/health/strategies", timeout=5.0)
+    loud = _relay_read_error(res, what="positions")
+    if loud is not None:
+        return loud
+    return _ok({"source": "relay_api", "positions": res["body"]})
 
 
 @mcp.tool(
@@ -1085,49 +1517,52 @@ async def tp_get_positions() -> str:
 async def tp_get_daily_pnl() -> str:
     """Get today's P&L estimates from the daily loss tracker state file.
 
-    Reads daily_pnl_state.json written by the relay's DailyLossTracker.
-    Shows per-account estimated P&L and remaining loss budget.
+    Reads daily_pnl_state.json. Falls back to RELAY_URL/health. A relay 401/403 is
+    reported LOUD as an auth failure, never masqueraded as empty P&L.
 
-    Falls back to RELAY_URL/health if the state file is not found.
+    Returns (envelope):
+        {"ok": true, "data": {"source", "pnl"}}
+        {"ok": false, "code": "pnl_state_unreadable" | "relay_auth_failed" | ..., "detail": ...}
 
-    Returns:
-        JSON with per-account P&L estimates and global totals.
-
-    Note: These are ESTIMATED P&L values from signal tracking, not confirmed broker fills.
+    Note: values are ESTIMATED from signal tracking, not confirmed broker fills.
     """
     pnl_path = _daily_pnl_path()
     if pnl_path and pnl_path.exists():
         try:
             data = json.loads(pnl_path.read_text())
-            return _json({"source": "daily_pnl_state.json", "data": data})
         except Exception as e:
-            logger.warning("daily_pnl_read_failed: %s", e)
+            return _err(
+                "pnl_state_unreadable",
+                f"daily_pnl_state.json exists but could not be parsed: {e}",
+            )
+        return _ok({"source": "daily_pnl_state.json", "pnl": data})
 
-    # Fall back to relay API
-    relay = _relay_url()
-    if relay:
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(f"{relay}/health", headers=_relay_auth_headers())
-                if resp.status_code == 200:
-                    health = resp.json()
-                    pnl_section = health.get("daily_pnl", health.get("risk", {}))
-                    return _json({"source": "relay_api", "data": pnl_section})
-        except Exception:
-            pass
+    if not relay_client.configured():
+        return _ok(
+            {"source": None, "pnl": {}},
+            note=(
+                "daily_pnl_state.json not found. Set RELAY_DIR to your relay installation or "
+                "RELAY_URL to the running relay."
+            ),
+        )
 
-    return _json({
-        "pnl": {},
-        "note": (
-            "daily_pnl_state.json not found and relay API unreachable. "
-            "Set RELAY_DIR to your relay installation or RELAY_URL to the running relay."
-        ),
-    })
+    res = await relay_client.get("/health", timeout=5.0)
+    loud = _relay_read_error(res, what="daily P&L")
+    if loud is not None:
+        return loud
+    health = res["body"]
+    pnl_section = (
+        health.get("daily_pnl", health.get("risk", {}))
+        if isinstance(health, dict)
+        else {}
+    )
+    return _ok({"source": "relay_api", "pnl": pnl_section})
 
 
 # ---------------------------------------------------------------------------
 # Tools — Health & Status
 # ---------------------------------------------------------------------------
+
 
 @mcp.tool(
     name="tp_get_relay_health",
@@ -1140,35 +1575,25 @@ async def tp_get_daily_pnl() -> str:
     },
 )
 async def tp_get_relay_health() -> str:
-    """Check relay health via the /health endpoint.
+    """Check relay health via the /health endpoint. Requires RELAY_URL.
 
-    Requires RELAY_URL env var (e.g. https://relay.yourdomain.app).
-
-    Returns:
-        JSON with relay status including version, uptime, and component health.
-        Returns {"error": "not_configured"} if RELAY_URL is not set.
-        Returns {"error": "unreachable"} if the relay is down.
+    Returns (envelope):
+        {"ok": true, "data": {relay health json}, "http_status", "relay_url"}
+        {"ok": false, "code": "not_configured" | "timeout" | "relay_auth_failed" | ..., "detail": ...}
     """
-    relay = _relay_url()
-    if not relay:
-        return _json({
-            "error": "not_configured",
-            "detail": "Set RELAY_URL env var to your relay's base URL (e.g. https://relay.themostboringdomain.app).",
-        })
+    if not relay_client.configured():
+        return _err(
+            "not_configured",
+            "Set RELAY_URL env var to your relay's base URL (e.g. https://<RELAY_HOST>).",
+        )
 
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{relay}/health", headers=_relay_auth_headers())
-            return _json({
-                "ok": resp.status_code == 200,
-                "http_status": resp.status_code,
-                "relay_url": relay,
-                "data": resp.json() if resp.status_code == 200 else {"raw": resp.text[:500]},
-            })
-    except httpx.TimeoutException:
-        return _json({"error": "timeout", "relay_url": relay, "detail": "Relay did not respond within 10s"})
-    except Exception as e:
-        return _json({"error": "unreachable", "relay_url": relay, "detail": str(e)})
+    res = await relay_client.get("/health", timeout=10.0)
+    loud = _relay_read_error(res, what="relay health")
+    if loud is not None:
+        return loud
+    return _ok(
+        res["body"], http_status=res["status_code"], relay_url=relay_client.base_url()
+    )
 
 
 @mcp.tool(
@@ -1182,85 +1607,134 @@ async def tp_get_relay_health() -> str:
     },
 )
 async def tp_get_strategy_health() -> str:
-    """Get per-strategy health status from the relay's /health/strategies endpoint.
+    """Get per-strategy health from the relay's /health/strategies endpoint. Requires RELAY_URL.
 
-    Returns signal counts, enabled status, last signal time, and any halts
-    per strategy as reported by the running relay process.
-
-    Requires RELAY_URL env var.
-
-    Returns:
-        JSON with per-strategy status from the relay API.
-        Returns {"error": "not_configured"} if RELAY_URL is not set.
+    Returns (envelope):
+        {"ok": true, "data": {per-strategy status}, "http_status"}
+        {"ok": false, "code": "not_configured" | "relay_auth_failed" | ..., "detail": ...}
     """
-    relay = _relay_url()
-    if not relay:
-        return _json({
-            "error": "not_configured",
-            "detail": "Set RELAY_URL env var to your relay's base URL (e.g. https://relay.themostboringdomain.app).",
-        })
+    if not relay_client.configured():
+        return _err(
+            "not_configured",
+            "Set RELAY_URL env var to your relay's base URL (e.g. https://<RELAY_HOST>).",
+        )
 
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{relay}/health/strategies", headers=_relay_auth_headers())
-            return _json({
-                "ok": resp.status_code == 200,
-                "http_status": resp.status_code,
-                "data": resp.json() if resp.status_code == 200 else {"raw": resp.text[:500]},
-            })
-    except Exception as e:
-        return _json({"error": "unreachable", "detail": str(e)})
+    res = await relay_client.get("/health/strategies", timeout=10.0)
+    loud = _relay_read_error(res, what="strategy health")
+    if loud is not None:
+        return loud
+    return _ok(res["body"], http_status=res["status_code"])
 
 
 # ---------------------------------------------------------------------------
 # Tools — Control (flatten / pause / resume)
 # ---------------------------------------------------------------------------
 
+
+def _control_failure_reason(body: object) -> Optional[str]:
+    """Inspect a control endpoint's HTTP-200 body for a NON-success signal.
+
+    Control calls back tp_flatten_all / tp_flatten_strategy — these are EXITS, so a
+    200 is NOT enough: an HTTP 200 with success=false (or an error/failed body, or a
+    non-JSON body) is a REJECTED flatten and must fail LOUD, exactly like
+    tp_send_signal parses body.success. For an emergency exit, ambiguity (a non-JSON /
+    unparseable 200) is treated as failure — a loud false-negative the operator can
+    verify beats a silent false-positive that leaves a live position open.
+
+    Returns a human reason string when the action did NOT clearly succeed, else None.
+    """
+    if not isinstance(body, dict):
+        return "non-dict response body"
+    # Transport wraps a non-JSON 200 as {"raw": "..."} — unconfirmed for an exit.
+    if set(body.keys()) == {"raw"}:
+        return f"non-JSON response body: {str(body.get('raw'))[:120]}"
+    if body.get("success") is False:
+        return "response success=false"
+    if body.get("ok") is False:
+        return "response ok=false"
+    if body.get("error"):
+        return f"response error: {body.get('error')}"
+    failed = body.get("failed")
+    if isinstance(failed, (list, dict)) and len(failed) > 0:
+        return f"response reports failed items: {failed}"
+    return None
+
+
 async def _post_control(path: str, *, action_label: str) -> str:
     """POST to a control endpoint, trying Forge console first then relay.
 
-    Forge console (FORGE_CONSOLE_URL) is tried first — it owns flatten/pause for
-    trident-forge strategies. Falls back to relay-native control endpoints.
-    Returns structured JSON with ok/error and any response body.
+    Forge (FORGE_CONSOLE_URL) is tried first — it owns flatten/pause for trident-forge
+    strategies. Falls back to relay-native control endpoints.
+
+    Used by tp_flatten_all / tp_flatten_strategy (EXITS — must fail LOUD). A target is
+    only treated as success when it returns <400 AND its body does not signal failure
+    (see _control_failure_reason). Any other outcome records a loud error and falls
+    through to the next target; nothing is swallowed.
     """
-    forge = _forge_console_url()
-    relay = _relay_url()
+    targets: list[_BaseBackendClient] = []
+    if forge_client.configured():
+        targets.append(forge_client)
+    if relay_client.configured():
+        targets.append(relay_client)
 
-    if not forge and not relay:
-        return _json({
-            "error": "not_configured",
-            "detail": (
-                f"Cannot execute {action_label}. "
-                "Set FORGE_CONSOLE_URL (e.g. http://localhost:8090) or RELAY_URL."
-            ),
-        })
+    if not targets:
+        return _err(
+            "not_configured",
+            f"Cannot execute {action_label}. Set FORGE_CONSOLE_URL (e.g. http://localhost:8090) or RELAY_URL.",
+        )
 
-    targets: list[tuple[str, dict[str, str]]] = []
-    if forge:
-        targets.append((forge + path, _forge_auth_headers()))
-    if relay:
-        targets.append((relay + path, _relay_auth_headers()))
-
-    last_err = ""
-    for url, headers in targets:
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(url, headers=headers)
-                try:
-                    body = resp.json()
-                except Exception:
-                    body = {"raw": resp.text[:500]}
-                return _json({
-                    "ok": resp.status_code < 400,
-                    "action": action_label,
-                    "http_status": resp.status_code,
-                    "response": body,
-                })
-        except Exception as e:
-            last_err = str(e)
+    last: Optional[str] = None
+    for client in targets:
+        res = await client.post(path, timeout=10.0)
+        if res["transport_ok"]:
+            status = res["status_code"]
+            if status is not None and status < 400:
+                # <400 is necessary but NOT sufficient for an exit. Parse the body:
+                # a 200 that signals failure is a REJECTED flatten, not a success.
+                reason = _control_failure_reason(res["body"])
+                if reason is None:
+                    return _ok(
+                        {"response": res["body"]},
+                        action=action_label,
+                        http_status=status,
+                        via=client.name,
+                    )
+                last = _err(
+                    "control_rejected",
+                    f"{client.name} returned HTTP {status} for {action_label}, but the response "
+                    f"indicates it did NOT succeed ({reason}). Treating as a FAILED exit.",
+                    action=action_label,
+                    http_status=status,
+                    via=client.name,
+                    response=res["body"],
+                )
+                continue
+            # Got a response but an error status — record it LOUD and try the next target.
+            last = _err(
+                "control_http_error",
+                f"{client.name} returned HTTP {status} for {action_label}.",
+                action=action_label,
+                http_status=status,
+                via=client.name,
+                response=res["body"],
+            )
             continue
+        last = _err(
+            res["error_code"] or "request_failed",
+            f"{client.name} unreachable for {action_label}: {res['error']}",
+            action=action_label,
+            via=client.name,
+        )
 
-    return _json({"error": "all_targets_failed", "action": action_label, "detail": last_err})
+    return (
+        last
+        if last is not None
+        else _err(
+            "all_targets_failed",
+            f"All control targets failed for {action_label}.",
+            action=action_label,
+        )
+    )
 
 
 @mcp.tool(
@@ -1274,50 +1748,49 @@ async def _post_control(path: str, *, action_label: str) -> str:
     },
 )
 async def tp_system_status() -> str:
-    """Consolidated operational checklist — run this at the start of every trading session.
+    """Consolidated operational checklist — run at the start of every trading session.
 
     Checks relay health, engine paused state, per-strategy health, current positions,
-    and today's P&L vs limits in a single call. Returns a structured pass/fail for
-    each check so you can confirm the system is ready before any session opens.
+    and today's P&L vs limits in one call. Relay auth failures are reported in the
+    checklist as explicit FAILs, never silently treated as healthy/flat.
 
-    Returns:
-        JSON with:
-        - relay: health check result (ok / unreachable / not_configured)
-        - engine_paused: whether the relay engine is halted
-        - strategies: enabled/disabled/halted state per strategy
-        - positions: current open positions
-        - daily_pnl: estimated P&L vs daily loss limits
-        - checklist: pass/fail summary for each operational check
-        - overall_ready: True only if all checks pass
+    Returns (envelope):
+        {"ok": true, "data": {"overall_ready", "checklist", "relay", "engine_paused",
+                              "strategies", "positions", "daily_pnl", "sources"}}
     """
-    relay = _relay_url()
-    forge = _forge_console_url()
     results: dict[str, object] = {}
     checklist: dict[str, str] = {}
+    configured = relay_client.configured()
 
     # 1 — Relay health
     relay_ok = False
-    if relay:
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.get(f"{relay}/health", headers=_relay_auth_headers())
-                relay_ok = r.status_code == 200
-                try:
-                    results["relay"] = r.json()
-                except Exception:
-                    results["relay"] = {"raw": r.text[:300]}
-                # Extract paused state if present
-                health_data = results["relay"] if isinstance(results["relay"], dict) else {}
-                engine_paused = health_data.get("engine_paused", False)
-                results["engine_paused"] = engine_paused
-                checklist["relay_up"] = "PASS" if relay_ok else "FAIL — relay returned non-200"
-                checklist["engine_running"] = (
-                    "FAIL — engine is PAUSED (new entries blocked)" if engine_paused else "PASS"
-                )
-        except Exception as e:
-            results["relay"] = {"error": str(e)}
-            checklist["relay_up"] = f"FAIL — {e}"
+    engine_paused: object = None
+    if configured:
+        r = await relay_client.get("/health", timeout=8.0)
+        if not r["transport_ok"]:
+            results["relay"] = {"error": r["error"], "error_code": r["error_code"]}
+            checklist["relay_up"] = f"FAIL — relay unreachable: {r['error']}"
             checklist["engine_running"] = "UNKNOWN — relay unreachable"
+        elif r["status_code"] in (401, 403):
+            results["relay"] = {"error": "auth_failed", "http_status": r["status_code"]}
+            checklist["relay_up"] = (
+                f"FAIL — relay auth failed (HTTP {r['status_code']}); check CONTROL_SECRET"
+            )
+            checklist["engine_running"] = "UNKNOWN — relay auth failed"
+        else:
+            relay_ok = r["status_code"] == 200
+            results["relay"] = r["body"]
+            health_data = r["body"] if isinstance(r["body"], dict) else {}
+            engine_paused = health_data.get("engine_paused", False)
+            results["engine_paused"] = engine_paused
+            checklist["relay_up"] = (
+                "PASS" if relay_ok else f"FAIL — relay returned HTTP {r['status_code']}"
+            )
+            checklist["engine_running"] = (
+                "FAIL — engine is PAUSED (new entries blocked)"
+                if engine_paused
+                else "PASS"
+            )
     else:
         results["relay"] = "not_configured"
         checklist["relay_up"] = "SKIP — RELAY_URL not set"
@@ -1325,18 +1798,28 @@ async def tp_system_status() -> str:
 
     # 2 — Strategy health
     strategy_health: dict[str, object] = {}
-    if relay:
-        try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                r = await client.get(f"{relay}/health/strategies", headers=_relay_auth_headers())
-                if r.status_code == 200:
-                    strategy_health = r.json()
-        except Exception:
-            pass
+    if configured:
+        r = await relay_client.get("/health/strategies", timeout=8.0)
+        if not r["transport_ok"]:
+            checklist["strategy_health_fetch"] = f"FAIL — {r['error']}"
+        elif r["status_code"] in (401, 403):
+            checklist["strategy_health_fetch"] = (
+                f"FAIL — auth (HTTP {r['status_code']})"
+            )
+        elif r["status_code"] == 200 and isinstance(r["body"], dict):
+            strategy_health = r["body"]
+        else:
+            checklist["strategy_health_fetch"] = f"WARN — HTTP {r['status_code']}"
     results["strategies"] = strategy_health
 
-    halted = [k for k, v in strategy_health.items() if isinstance(v, dict) and v.get("halted")]
-    disabled = [k for k, v in strategy_health.items() if isinstance(v, dict) and not v.get("enabled", True)]
+    halted = [
+        k for k, v in strategy_health.items() if isinstance(v, dict) and v.get("halted")
+    ]
+    disabled = [
+        k
+        for k, v in strategy_health.items()
+        if isinstance(v, dict) and not v.get("enabled", True)
+    ]
     checklist["strategy_halts"] = (
         f"FAIL — halted strategies: {', '.join(halted)}" if halted else "PASS"
     )
@@ -1347,8 +1830,16 @@ async def tp_system_status() -> str:
     # 3 — Positions
     state_files = _read_state_files()
     results["positions"] = state_files
-    open_pos = [k for k, v in state_files.items() if isinstance(v, dict) and v.get("state") not in ("FLAT", None, "")]
-    checklist["open_positions"] = f"{len(open_pos)} open: {', '.join(open_pos)}" if open_pos else "PASS — all flat"
+    open_pos = [
+        k
+        for k, v in state_files.items()
+        if isinstance(v, dict) and v.get("state") not in ("FLAT", None, "")
+    ]
+    checklist["open_positions"] = (
+        f"{len(open_pos)} open: {', '.join(open_pos)}"
+        if open_pos
+        else "PASS — all flat"
+    )
 
     # 4 — Daily P&L
     pnl_data: dict[str, object] = {}
@@ -1356,50 +1847,58 @@ async def tp_system_status() -> str:
     if pnl_path and pnl_path.exists():
         try:
             pnl_data = json.loads(pnl_path.read_text())
-        except Exception:
-            pass
-    elif relay:
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                r = await client.get(f"{relay}/health", headers=_relay_auth_headers())
-                if r.status_code == 200:
-                    h = r.json()
-                    pnl_data = h.get("daily_pnl", h.get("risk", {}))
-        except Exception:
-            pass
+        except Exception as e:
+            checklist["daily_pnl_fetch"] = f"WARN — pnl state unreadable: {e}"
+    elif configured:
+        r = await relay_client.get("/health", timeout=5.0)
+        if (
+            r["transport_ok"]
+            and r["status_code"] == 200
+            and isinstance(r["body"], dict)
+        ):
+            pnl_data = r["body"].get("daily_pnl", r["body"].get("risk", {}))
+        elif r["transport_ok"] and r["status_code"] in (401, 403):
+            checklist["daily_pnl_fetch"] = f"FAIL — auth (HTTP {r['status_code']})"
     results["daily_pnl"] = pnl_data
 
-    # Detect any account approaching daily loss limit
     pnl_warnings: list[str] = []
-    for acct, info in (pnl_data.items() if isinstance(pnl_data, dict) else []):
+    for acct, info in pnl_data.items() if isinstance(pnl_data, dict) else []:
         if isinstance(info, dict):
             remaining = info.get("remaining_loss_budget", info.get("budget_remaining"))
-            if remaining is not None and float(remaining) < 300:
-                pnl_warnings.append(f"{acct}: ${remaining:.0f} budget remaining")
+            if remaining is not None:
+                try:
+                    if float(remaining) < 300:
+                        pnl_warnings.append(
+                            f"{acct}: ${float(remaining):.0f} budget remaining"
+                        )
+                except (ValueError, TypeError):
+                    pass
     checklist["daily_loss_budget"] = (
         f"WARN — low budget: {'; '.join(pnl_warnings)}" if pnl_warnings else "PASS"
     )
 
-    overall_ready = all(
-        v.startswith("PASS") or v.startswith("SKIP") or v.startswith("WARN")
+    overall_ready = relay_ok and all(
+        v.startswith(("PASS", "SKIP", "WARN"))
         for v in checklist.values()
         if not v.startswith("UNKNOWN")
-    ) and relay_ok
+    )
 
-    return _json({
-        "overall_ready": overall_ready,
-        "checklist": checklist,
-        "relay": results.get("relay"),
-        "engine_paused": results.get("engine_paused"),
-        "strategies": results.get("strategies"),
-        "positions": results.get("positions"),
-        "daily_pnl": results.get("daily_pnl"),
-        "sources": {
-            "relay_url": relay or "not set",
-            "forge_console_url": forge or "not set",
-            "state_dir": str(_state_dir() or "not found"),
-        },
-    })
+    return _ok(
+        {
+            "overall_ready": overall_ready,
+            "checklist": checklist,
+            "relay": results.get("relay"),
+            "engine_paused": results.get("engine_paused"),
+            "strategies": results.get("strategies"),
+            "positions": results.get("positions"),
+            "daily_pnl": results.get("daily_pnl"),
+            "sources": {
+                "relay_url": relay_client.base_url() or "not set",
+                "forge_console_url": forge_client.base_url() or "not set",
+                "state_dir": str(_state_dir() or "not found"),
+            },
+        }
+    )
 
 
 @mcp.tool(
@@ -1415,45 +1914,33 @@ async def tp_system_status() -> str:
 async def tp_eval_status() -> str:
     """Check eval account progress — P&L vs profit target, distance to drawdown limits.
 
-    Reads from relay daily P&L state and account config. Shows how far each
-    eval-type account is from hitting the profit target or triggering a loss limit.
-
-    Useful for: daily session planning, deciding whether to run aggressive or
-    conservative sizing, and determining readiness to pass the eval.
-
-    Returns:
-        JSON with per-account eval progress:
-        - account_type: eval / standard / funded
-        - pnl_today: estimated P&L today
-        - profit_target: eval pass threshold (None if not an eval account)
-        - target_remaining: dollars left to hit the target
-        - daily_loss_limit: max loss before account is breached
-        - daily_loss_remaining: budget left today
-        - trailing_dd_remaining: distance to trailing drawdown limit
-        - status: on_track / at_risk / near_target / target_hit
+    Returns (envelope):
+        {"ok": true, "data": {"accounts": [...]}, "note": ...}
     """
     cfg = _load_config()
     accounts = cfg.get("accounts", {})
 
-    # Get P&L state
     pnl_data: dict[str, object] = {}
+    pnl_note: Optional[str] = None
     pnl_path = _daily_pnl_path()
     if pnl_path and pnl_path.exists():
         try:
             pnl_data = json.loads(pnl_path.read_text())
-        except Exception:
-            pass
+        except Exception as e:
+            pnl_note = f"daily_pnl_state.json unreadable: {e}"
 
-    relay = _relay_url()
-    if not pnl_data and relay:
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                r = await client.get(f"{relay}/health", headers=_relay_auth_headers())
-                if r.status_code == 200:
-                    h = r.json()
-                    pnl_data = h.get("daily_pnl", h.get("risk", {}))
-        except Exception:
-            pass
+    if not pnl_data and relay_client.configured():
+        r = await relay_client.get("/health", timeout=5.0)
+        if (
+            r["transport_ok"]
+            and r["status_code"] == 200
+            and isinstance(r["body"], dict)
+        ):
+            pnl_data = r["body"].get("daily_pnl", r["body"].get("risk", {}))
+        elif r["transport_ok"] and r["status_code"] in (401, 403):
+            pnl_note = f"relay P&L fetch failed: auth (HTTP {r['status_code']}); check CONTROL_SECRET"
+        elif not r["transport_ok"]:
+            pnl_note = f"relay P&L fetch failed: {r['error']}"
 
     eval_accounts: list[dict[str, object]] = []
     for acct_id, acct in accounts.items():
@@ -1464,8 +1951,14 @@ async def tp_eval_status() -> str:
         trailing_dd_buffer = acct.get("trailing_dd_buffer", 0)
 
         pnl_info = pnl_data.get(acct_id, {}) if isinstance(pnl_data, dict) else {}
-        pnl_today = float(pnl_info.get("pnl_today", 0)) if isinstance(pnl_info, dict) else 0.0
-        remaining_budget = float(pnl_info.get("remaining_loss_budget", max_daily_loss)) if isinstance(pnl_info, dict) else float(max_daily_loss)
+        pnl_today = (
+            float(pnl_info.get("pnl_today", 0)) if isinstance(pnl_info, dict) else 0.0
+        )
+        remaining_budget = (
+            float(pnl_info.get("remaining_loss_budget", max_daily_loss))
+            if isinstance(pnl_info, dict)
+            else float(max_daily_loss)
+        )
 
         target_remaining = (float(profit_target) - pnl_today) if profit_target else None
 
@@ -1473,32 +1966,40 @@ async def tp_eval_status() -> str:
             status = "TARGET_HIT"
         elif remaining_budget < float(max_daily_loss) * 0.2:
             status = "AT_RISK"
-        elif profit_target and target_remaining is not None and target_remaining < float(profit_target) * 0.2:
+        elif (
+            profit_target
+            and target_remaining is not None
+            and target_remaining < float(profit_target) * 0.2
+        ):
             status = "NEAR_TARGET"
         else:
             status = "ON_TRACK"
 
-        eval_accounts.append({
-            "account_id": acct_id,
-            "name": acct.get("name", acct_id),
-            "account_type": acct_type,
-            "pnl_today": round(pnl_today, 2),
-            "profit_target": profit_target,
-            "target_remaining": round(target_remaining, 2) if target_remaining is not None else None,
-            "daily_loss_limit": max_daily_loss,
-            "daily_loss_remaining": round(remaining_budget, 2),
-            "trailing_dd_limit": trailing_dd,
-            "trailing_dd_buffer": trailing_dd_buffer,
-            "status": status,
-        })
+        eval_accounts.append(
+            {
+                "account_id": acct_id,
+                "name": acct.get("name", acct_id),
+                "account_type": acct_type,
+                "pnl_today": round(pnl_today, 2),
+                "profit_target": profit_target,
+                "target_remaining": round(target_remaining, 2)
+                if target_remaining is not None
+                else None,
+                "daily_loss_limit": max_daily_loss,
+                "daily_loss_remaining": round(remaining_budget, 2),
+                "trailing_dd_limit": trailing_dd,
+                "trailing_dd_buffer": trailing_dd_buffer,
+                "status": status,
+            }
+        )
 
-    return _json({
-        "accounts": eval_accounts,
-        "note": (
-            "P&L values are relay estimates from signal tracking — not confirmed broker fills. "
-            "Always verify against your TradersPost / broker dashboard before passing judgment on target."
-        ),
-    })
+    note = (
+        "P&L values are relay estimates from signal tracking — not confirmed broker fills. "
+        "Always verify against your TradersPost / broker dashboard before passing judgment on target."
+    )
+    if pnl_note:
+        note = f"{pnl_note}. {note}"
+    return _ok({"accounts": eval_accounts}, note=note)
 
 
 @mcp.tool(
@@ -1514,15 +2015,12 @@ async def tp_eval_status() -> str:
 async def tp_flatten_all() -> str:
     """Send EXIT signals to all open positions immediately.
 
-    DESTRUCTIVE — sends live exit signals that will close real positions.
-    Use only in emergencies: approaching drawdown limit, system malfunction,
-    or intentional session end.
+    DESTRUCTIVE — closes real positions. Use only in emergencies. Targets Forge
+    console (/api/control/flatten-all) first, then relay. Any failure fails LOUD.
 
-    Targets Forge console (/api/control/flatten-all) first, then relay.
-    Auth: CONSOLE_TOKEN (forge) or CONTROL_SECRET (relay).
-
-    Returns:
-        JSON with exits sent per strategy and any errors.
+    Returns (envelope):
+        {"ok": true, "data": {"response": ...}, "action", "via"}
+        {"ok": false, "code": "...", "detail": ...}
     """
     return await _post_control("/api/control/flatten-all", action_label="flatten_all")
 
@@ -1537,23 +2035,31 @@ async def tp_flatten_all() -> str:
         "openWorldHint": True,
     },
 )
-async def tp_flatten_strategy(strategy_id: str) -> str:
+async def tp_flatten_strategy(
+    strategy_id: Annotated[
+        str,
+        Field(
+            description="Strategy identifier (e.g. 'coord_mnq_gmr', 'sil_crusher'). Use tp_list_strategies.",
+            min_length=1,
+            max_length=80,
+        ),
+    ],
+) -> str:
     """Send an EXIT signal for a single strategy's open position.
 
-    DESTRUCTIVE — sends a live exit signal to close the position for this strategy only.
+    DESTRUCTIVE — closes the position for this strategy only. Fails LOUD on any error.
 
-    Args:
-        strategy_id: Strategy identifier (e.g. 'coord_mnq_gmr', 'sil_crusher').
-                     Use tp_list_strategies to see valid IDs.
-
-    Returns:
-        JSON with exit send result and any errors.
+    Returns (envelope):
+        {"ok": true, "data": {"response": ...}, "action", "via"}
+        {"ok": false, "code": "invalid_strategy_id" | ..., "detail": ...}
     """
-    # Basic sanitization — strategy IDs are alphanumeric + underscores only
     import re
+
     if not re.match(r"^[a-z0-9_]{1,80}$", strategy_id):
-        return _json({"error": "invalid_strategy_id", "detail": "Strategy ID must match [a-z0-9_]{1,80}"})
-    return await _post_control(f"/api/control/flatten/{strategy_id}", action_label=f"flatten_{strategy_id}")
+        return _err("invalid_strategy_id", "Strategy ID must match [a-z0-9_]{1,80}")
+    return await _post_control(
+        f"/api/control/flatten/{strategy_id}", action_label=f"flatten_{strategy_id}"
+    )
 
 
 @mcp.tool(
@@ -1569,15 +2075,10 @@ async def tp_flatten_strategy(strategy_id: str) -> str:
 async def tp_pause_engine() -> str:
     """Pause the trading engine — blocks all new entry signals. Exits still fire.
 
-    Use when: you want to stop taking new positions without closing existing ones,
-    ahead of a high-impact news event, or when you need time to review P&L.
-
     EXITS ARE SACRED — pausing does not block exit signals.
-
     Use tp_resume_engine to re-enable entries.
 
-    Returns:
-        JSON confirming the pause was applied.
+    Returns (envelope): {"ok": bool, ...}
     """
     return await _post_control("/api/control/pause", action_label="pause_engine")
 
@@ -1595,11 +2096,9 @@ async def tp_pause_engine() -> str:
 async def tp_resume_engine() -> str:
     """Resume the trading engine after a pause — re-enables new entry signals.
 
-    Use after tp_pause_engine once you are ready to allow new positions.
     Check tp_system_status first to confirm the system is healthy before resuming.
 
-    Returns:
-        JSON confirming the engine was resumed.
+    Returns (envelope): {"ok": bool, ...}
     """
     return await _post_control("/api/control/resume", action_label="resume_engine")
 
@@ -1607,6 +2106,7 @@ async def tp_resume_engine() -> str:
 # ---------------------------------------------------------------------------
 # Resources — static context
 # ---------------------------------------------------------------------------
+
 
 @mcp.resource("traderspost://signal-format")
 async def signal_format_resource() -> str:
@@ -1632,21 +2132,17 @@ Response:
   {
     "id": "signal-uuid",
     "success": true,
-    "tradePlan": {
-      "action": "buy",
-      "orderType": "market",
-      "quantity": 5,
-      "takeProfit": null,
-      "stopLoss": null
-    }
+    "tradePlan": { "action": "buy", "orderType": "market", "quantity": 5 }
   }
+
+  NOTE: HTTP 200 with "success": false is a REJECTED signal, not a sent order.
 
 Webhook URL env vars:
   In relay mode: each strategy's webhook_ref field names the env var.
   In standalone mode: TP_WEBHOOK_<STRATEGY_KEY_UPPER>
 
 Use tp_list_strategies to see configured strategies and their webhook_ref names.
-Always test with test=true before sending live signals.
+tp_send_signal is dry-run by default — pass live=True to place a real order.
 """
 
 
@@ -1682,6 +2178,7 @@ async def active_accounts_resource() -> str:
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
+
 
 def main() -> None:
     mcp.run(transport="stdio")

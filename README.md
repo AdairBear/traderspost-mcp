@@ -10,7 +10,7 @@ Send trade signals, inspect strategy configs, query trade history, and monitor p
 
 ## What It Does
 
-11 MCP tools covering the full trading workflow:
+17 MCP tools covering the full trading workflow:
 
 | Category | Tools |
 |----------|-------|
@@ -18,7 +18,20 @@ Send trade signals, inspect strategy configs, query trade history, and monitor p
 | Signal submission | `tp_send_signal` |
 | Trade history (SQLite) | `tp_get_recent_trades`, `tp_get_fills`, `tp_get_trade_stats` |
 | Position state | `tp_get_positions`, `tp_get_daily_pnl` |
-| Health monitoring | `tp_get_relay_health`, `tp_get_strategy_health` |
+| Health & status | `tp_get_relay_health`, `tp_get_strategy_health`, `tp_system_status`, `tp_eval_status` |
+| Control (destructive) | `tp_flatten_all`, `tp_flatten_strategy`, `tp_pause_engine`, `tp_resume_engine` |
+
+### Response envelope
+
+Every tool returns one shape. `ok` reflects **semantic** success, not the HTTP status —
+a TradersPost HTTP 200 with `success: false` is a rejection and returns `ok: false`.
+
+```jsonc
+// success
+{ "ok": true,  "data": { /* result */ }, /* ...extras */ }
+// failure
+{ "ok": false, "code": "machine_code", "detail": "human readable", /* ... */ }
+```
 
 Plus two MCP resources:
 - `traderspost://signal-format` — webhook payload reference
@@ -161,20 +174,28 @@ Note: Modifies local config only — restart or redeploy the relay for changes t
 
 ### `tp_send_signal` ⚠️
 
-Send a trade signal to TradersPost. **Always use `test=True` first.**
+Send a trade signal to TradersPost. **Dry-run by default — pass `live=True` to place a real order.**
 
 ```
 Args:
   strategy (str): Strategy key (or standalone env var suffix)
   ticker (str):   Instrument — "MNQ", "SIL", "MGC", "ES", etc.
-  action (str):   "buy", "sell", "exit", or "cancel"
+  action (str):   "buy", "sell" (entries), "exit", "cancel" (exits)
   quantity (int): Number of contracts (default: 1)
   sentiment (str, optional): "bullish", "bearish", or "flat"
   order_type (str, optional): "market", "limit", or "stop"
   take_profit (float, optional): Take profit price level
   stop_loss (float, optional): Stop loss price level
-  test (bool): True = dry-run (no execution). Default: False
+  live (bool):  True = REAL order. Default False = dry-run preview only.
+  test (bool, optional): Force dry-run. If True, overrides live=True (safety wins).
 ```
+
+**Replay safety:** every attempt is logged to a JSONL audit file (`TP_ATTEMPT_LOG`)
+before the POST. An identical *live entry* (buy/sell) within `TP_DEDUP_WINDOW_SEC`
+(default 30s) is refused to prevent a timeout-retry duplicate order.
+
+**Exits are sacred:** `exit`/`cancel` are never deduplicated, fire even on a disabled
+strategy, and a rejected exit always fails loud (`ok: false`).
 
 ### `tp_get_recent_trades`
 
