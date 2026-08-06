@@ -314,6 +314,50 @@ Returns: Per-strategy status from /health/strategies
 
 ---
 
+## Read-Only Mode
+
+`traderspost_mcp_readonly.py` is a thin proxy that exposes **only** status/read
+tools. Use it for any LLM-driven consumer that needs to observe the system but
+must never be able to trade — a monitoring alert, a dashboard agent, a chat bot.
+
+The write tools are **physically absent** from this server, not merely
+discouraged: they are never registered, so they do not appear in `tools/list`
+and `tools/call` returns `Unknown tool`. The allowlist is closed by default — a
+new tool appearing in `traderspost_mcp.py` stays hidden until its name is
+explicitly added to `READ_ONLY_TOOLS`.
+
+**Exposed (11):** `tp_list_strategies`, `tp_get_strategy`, `tp_get_recent_trades`,
+`tp_get_fills`, `tp_get_trade_stats`, `tp_get_positions`, `tp_get_daily_pnl`,
+`tp_eval_status`, `tp_get_relay_health`, `tp_get_strategy_health`,
+`tp_system_status`
+
+**Withheld (6):** `tp_send_signal`, `tp_flatten_all`, `tp_flatten_strategy`,
+`tp_toggle_strategy`, `tp_pause_engine`, `tp_resume_engine`
+
+Registration is gated on upstream's own MCP annotations. If an allowlisted tool
+ever reports `readOnlyHint != True` upstream — or disappears — the server aborts
+at startup rather than silently proxying a writer or reporting partial state.
+
+```json
+{
+  "mcpServers": {
+    "traderspost-readonly": {
+      "command": "/path/to/traderspost-mcp/run_mcp_readonly.sh",
+      "env": { "RELAY_DIR": "/path/to/prop_futures_relay" }
+    }
+  }
+}
+```
+
+No `TP_WEBHOOK_*` variable is required by any allowlisted tool, so a read-only
+deployment can omit every webhook URL from its environment entirely — belt and
+braces on top of the allowlist.
+
+Verified by `tests/test_readonly_wrapper.py`, which includes an end-to-end stdio
+MCP session asserting the trade tools are unlisted and uncallable over the wire.
+
+---
+
 ## Architecture
 
 ```
