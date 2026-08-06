@@ -266,8 +266,12 @@ strategies:
     quantity: 2
 """
     )
+    # `state` is required: a payload without it is unclassifiable, and the
+    # status/read path deliberately treats unclassifiable as NOT flat.
     (root / "data" / "state" / "sil_crusher.json").write_text(
-        json.dumps({"position": "long", "quantity": 2, "entry_price": 31.55})
+        json.dumps(
+            {"state": "LONG", "position": "long", "quantity": 2, "entry_price": 31.55}
+        )
     )
     monkeypatch.setenv("RELAY_DIR", str(root))
     return root

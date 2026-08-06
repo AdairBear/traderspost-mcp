@@ -565,37 +565,153 @@ def _format_strategy_summary(
     }
 
 
+class DbQueryError(RuntimeError):
+    """A read against trading_system.db failed.
+
+    Raised instead of returning an empty row list so that a missing table, a
+    locked/corrupt database, or a schema drift can never be reported to the
+    caller as "no trades". Callers turn this into a LOUD error envelope.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
 def _db_query(sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-    """Execute a read-only query against trading_system.db. Returns [] if DB missing."""
+    """Execute a read-only query against trading_system.db.
+
+    Args:
+        sql: Parameterized SELECT statement.
+        params: Bound parameters for the statement.
+
+    Returns:
+        The matched rows as dicts. An empty list means the query legitimately
+        matched nothing — it NEVER means the query failed.
+
+    Raises:
+        DbQueryError: The database is missing, unreadable, or the query failed.
+    """
     db = _db_path()
     if db is None:
-        return []
+        raise DbQueryError(
+            "trading_system.db not found (RELAY_DIR unset or DB missing) — "
+            "no query was executed."
+        )
+    conn = None
     try:
         conn = sqlite3.connect(str(db), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
         cur.execute(sql, params)
-        rows = [dict(r) for r in cur.fetchall()]
-        conn.close()
-        return rows
+        return [dict(r) for r in cur.fetchall()]
     except Exception as e:
-        logger.warning("db_query_failed: %s", e)
-        return []
+        logger.error("db_query_failed: %s: %s", type(e).__name__, e)
+        raise DbQueryError(f"{type(e).__name__}: {e}") from e
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _db_error(e: DbQueryError, *, what: str) -> str:
+    """Build the LOUD error envelope for a failed DB read.
+
+    Args:
+        e: The raised query error.
+        what: Human name of the data that could not be read.
+
+    Returns:
+        A serialized ``ok: false`` envelope with code ``db_query_failed``.
+    """
+    return _err(
+        "db_query_failed",
+        f"Query for {what} FAILED against trading_system.db. This is a DATABASE "
+        f"ERROR, not an empty result — do NOT read it as 'no trades'. {e.detail}",
+        source="sqlite",
+        db_path=str(_db_path() or "not found"),
+    )
+
+
+# --- Position state: FLAT must be proven, never assumed ---------------------
+#
+# A GO/NO-GO check may only report "flat" when a state file was read, parsed,
+# and carried a recognised FLAT marker. Everything else — unreadable file,
+# unknown schema, missing/blank state, no files at all — is UNKNOWN, and
+# UNKNOWN is treated exactly like an open position: NO-GO.
+
+STATE_FLAT = "FLAT"
+STATE_OPEN = "OPEN"
+STATE_UNKNOWN = "UNKNOWN"
 
 
 def _read_state_files() -> dict[str, Any]:
-    """Read all JSON files from data/state/ directory."""
+    """Read all JSON files from the data/state/ directory.
+
+    A file that cannot be read or parsed is recorded as an explicit error
+    marker rather than dropped, so callers can distinguish "unreadable" from
+    "flat". Never use the raw values for a GO/NO-GO decision — classify them
+    with :func:`_classify_position_state` first.
+
+    Returns:
+        Mapping of file stem to parsed JSON, or to an error marker dict.
+    """
     result: dict[str, Any] = {}
     state_dir = _state_dir()
     if state_dir is None:
         return result
-    for f in state_dir.glob("*.json"):
+    for f in sorted(state_dir.glob("*.json")):
         try:
             result[f.stem] = json.loads(f.read_text())
-        except Exception:
-            # A single malformed state file shouldn't blank the whole read; note it.
-            result[f.stem] = {"error": "unreadable_state_file"}
+        except Exception as e:
+            # A single malformed state file shouldn't blank the whole read; note
+            # it LOUDLY so it can never be mistaken for a flat position.
+            result[f.stem] = {
+                "error": "unreadable_state_file",
+                "detail": f"{type(e).__name__}: {e}",
+                "file": f.name,
+            }
     return result
+
+
+def _classify_position_state(value: Any) -> str:
+    """Classify one state-file payload as FLAT, OPEN, or UNKNOWN.
+
+    Fails toward UNKNOWN: only a dict carrying an explicit, non-blank ``state``
+    string of exactly "FLAT" (case-insensitive) may be called flat.
+
+    Args:
+        value: The parsed payload for one state file.
+
+    Returns:
+        One of ``STATE_FLAT``, ``STATE_OPEN``, ``STATE_UNKNOWN``.
+    """
+    if not isinstance(value, dict):
+        return STATE_UNKNOWN
+    if value.get("error"):
+        return STATE_UNKNOWN  # unreadable / error marker
+    if "state" not in value:
+        return STATE_UNKNOWN  # unknown schema — flatness cannot be proven
+    state = value.get("state")
+    if not isinstance(state, str) or not state.strip():
+        return STATE_UNKNOWN  # null/blank/non-string state
+    return STATE_FLAT if state.strip().upper() == STATE_FLAT else STATE_OPEN
+
+
+def _partition_position_states(
+    state_files: dict[str, Any],
+) -> tuple[list[str], list[str], list[str]]:
+    """Split state-file keys into (open, unknown, flat) buckets.
+
+    Args:
+        state_files: Output of :func:`_read_state_files`.
+
+    Returns:
+        Tuple of key lists: open positions, unknown/unprovable, proven flat.
+    """
+    buckets: dict[str, list[str]] = {STATE_OPEN: [], STATE_UNKNOWN: [], STATE_FLAT: []}
+    for key, value in state_files.items():
+        buckets[_classify_position_state(value)].append(key)
+    return buckets[STATE_OPEN], buckets[STATE_UNKNOWN], buckets[STATE_FLAT]
 
 
 def _build_where_clause(
@@ -1175,9 +1291,12 @@ async def tp_get_recent_trades(
 
     Reads webhook_responses in trading_system.db. Requires RELAY_DIR.
 
+    A failed query is reported LOUD as ``db_query_failed`` — it is never flattened
+    into an empty trade list.
+
     Returns (envelope):
         {"ok": true, "data": {"total_returned", "filters", "trades": [...]}}
-        {"ok": false, "code": "db_not_found", "detail": ...}
+        {"ok": false, "code": "db_not_found" | "db_query_failed", "detail": ...}
     """
     db = _db_path()
     if db is None:
@@ -1190,18 +1309,21 @@ async def tp_get_recent_trades(
     where, p = _build_where_clause(strategy, account_id, days)
     p.append(limit)
 
-    rows = _db_query(
-        f"""
-        SELECT id, trace_id, account_id, strategy, symbol, action, quantity,
-               signal_price, webhook_url_hash, response_status, tp_signal_id,
-               success, error_message, sent_at
-        FROM webhook_responses
-        {where}
-        ORDER BY sent_at DESC
-        LIMIT ?
-        """,
-        tuple(p),
-    )
+    try:
+        rows = _db_query(
+            f"""
+            SELECT id, trace_id, account_id, strategy, symbol, action, quantity,
+                   signal_price, webhook_url_hash, response_status, tp_signal_id,
+                   success, error_message, sent_at
+            FROM webhook_responses
+            {where}
+            ORDER BY sent_at DESC
+            LIMIT ?
+            """,
+            tuple(p),
+        )
+    except DbQueryError as e:
+        return _db_error(e, what="recent trade signals")
     for r in rows:
         r["success"] = bool(r.get("success"))
 
@@ -1241,10 +1363,12 @@ async def tp_get_fills(
 ) -> str:
     """Query actual fill data (execution prices, slippage) from local SQLite.
 
-    Reads the fills table. Requires RELAY_DIR.
+    Reads the fills table. Requires RELAY_DIR. A failed query is reported LOUD as
+    ``db_query_failed`` — it is never flattened into an empty fill list.
 
     Returns (envelope):
         {"ok": true, "data": {"total_returned", "filters", "fills": [...]}}
+        {"ok": false, "code": "db_query_failed", "detail": ...}
     """
     db = _db_path()
     if db is None:
@@ -1276,18 +1400,21 @@ async def tp_get_fills(
     p.append(limit)
 
     where = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
-    rows = _db_query(
-        f"""
-        SELECT id, trace_id, tp_signal_id, account_id, strategy, symbol, action,
-               quantity, signal_price, fill_price, slippage_ticks, slippage_dollars,
-               fill_time, source
-        FROM fills
-        {where}
-        ORDER BY fill_time DESC
-        LIMIT ?
-        """,
-        tuple(p),
-    )
+    try:
+        rows = _db_query(
+            f"""
+            SELECT id, trace_id, tp_signal_id, account_id, strategy, symbol, action,
+                   quantity, signal_price, fill_price, slippage_ticks, slippage_dollars,
+                   fill_time, source
+            FROM fills
+            {where}
+            ORDER BY fill_time DESC
+            LIMIT ?
+            """,
+            tuple(p),
+        )
+    except DbQueryError as e:
+        return _db_error(e, what="fill executions")
 
     return _ok(
         {
@@ -1325,10 +1452,12 @@ async def tp_get_trade_stats(
     """Aggregate trade statistics — signal success rate, fill slippage, per-strategy breakdown.
 
     Requires RELAY_DIR pointing to a relay installation with trading_system.db.
+    A failed query is reported LOUD as ``db_query_failed`` — it is never flattened
+    into zeroed-out statistics.
 
     Returns (envelope):
         {"ok": true, "data": {"webhook_stats", "fill_stats", "by_strategy", "by_account"}}
-        {"ok": false, "code": "db_not_found", "detail": ...}
+        {"ok": false, "code": "db_not_found" | "db_query_failed", "detail": ...}
     """
     db = _db_path()
     if db is None:
@@ -1348,15 +1477,64 @@ async def tp_get_trade_stats(
         extra_params.append(account_id)
     where = "WHERE " + " AND ".join(extra_conds)
 
-    webhook_rows = _db_query(
-        f"""
-        SELECT COUNT(*) as total,
-               SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes,
-               SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) as failures
-        FROM webhook_responses {where}
-        """,
-        tuple(extra_params),
-    )
+    # Use fill_time (NOT imported_at) to match the fills table schema.
+    fill_conds = ["fill_time >= ?"]
+    fill_params: list[Any] = [cutoff]
+    if strategy:
+        fill_conds.append("strategy = ?")
+        fill_params.append(strategy)
+    if account_id:
+        fill_conds.append("account_id = ?")
+        fill_params.append(account_id)
+    fill_where = "WHERE " + " AND ".join(fill_conds)
+
+    # All four reads share one failure path: if any query fails, the whole stat
+    # block is unreliable and must surface as an error, not as zeroed stats.
+    try:
+        webhook_rows = _db_query(
+            f"""
+            SELECT COUNT(*) as total,
+                   SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes,
+                   SUM(CASE WHEN success=0 THEN 1 ELSE 0 END) as failures
+            FROM webhook_responses {where}
+            """,
+            tuple(extra_params),
+        )
+        by_strat = _db_query(
+            f"""
+            SELECT strategy, COUNT(*) as total,
+                   SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes,
+                   MAX(sent_at) as last_signal
+            FROM webhook_responses {where}
+            GROUP BY strategy ORDER BY total DESC
+            """,
+            tuple(extra_params),
+        )
+        by_account = _db_query(
+            f"""
+            SELECT account_id, COUNT(*) as total,
+                   SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes
+            FROM webhook_responses {where}
+            GROUP BY account_id ORDER BY total DESC
+            """,
+            tuple(extra_params),
+        )
+        fill_rows = _db_query(
+            f"""
+            SELECT COUNT(*) as total,
+                   AVG(slippage_ticks) as avg_ticks,
+                   AVG(slippage_dollars) as avg_dollars,
+                   SUM(slippage_dollars) as total_cost,
+                   MAX(slippage_ticks) as worst_adverse,
+                   MIN(slippage_ticks) as best_favorable,
+                   SUM(CASE WHEN slippage_ticks > 0.01 THEN 1 ELSE 0 END) as adverse_count
+            FROM fills {fill_where}
+            """,
+            tuple(fill_params),
+        )
+    except DbQueryError as e:
+        return _db_error(e, what="trade statistics")
+
     wh = webhook_rows[0] if webhook_rows else {}
     total = wh.get("total", 0) or 0
     webhook_stats = {
@@ -1369,51 +1547,6 @@ async def tp_get_trade_stats(
         "period_days": days,
     }
 
-    by_strat = _db_query(
-        f"""
-        SELECT strategy, COUNT(*) as total,
-               SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes,
-               MAX(sent_at) as last_signal
-        FROM webhook_responses {where}
-        GROUP BY strategy ORDER BY total DESC
-        """,
-        tuple(extra_params),
-    )
-
-    by_account = _db_query(
-        f"""
-        SELECT account_id, COUNT(*) as total,
-               SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) as successes
-        FROM webhook_responses {where}
-        GROUP BY account_id ORDER BY total DESC
-        """,
-        tuple(extra_params),
-    )
-
-    # Use fill_time (NOT imported_at) to match the fills table schema.
-    fill_conds = ["fill_time >= ?"]
-    fill_params: list[Any] = [cutoff]
-    if strategy:
-        fill_conds.append("strategy = ?")
-        fill_params.append(strategy)
-    if account_id:
-        fill_conds.append("account_id = ?")
-        fill_params.append(account_id)
-    fill_where = "WHERE " + " AND ".join(fill_conds)
-
-    fill_rows = _db_query(
-        f"""
-        SELECT COUNT(*) as total,
-               AVG(slippage_ticks) as avg_ticks,
-               AVG(slippage_dollars) as avg_dollars,
-               SUM(slippage_dollars) as total_cost,
-               MAX(slippage_ticks) as worst_adverse,
-               MIN(slippage_ticks) as best_favorable,
-               SUM(CASE WHEN slippage_ticks > 0.01 THEN 1 ELSE 0 END) as adverse_count
-        FROM fills {fill_where}
-        """,
-        tuple(fill_params),
-    )
     fr = fill_rows[0] if fill_rows else {}
     fill_total = fr.get("total", 0) or 0
     fill_stats = {
@@ -1472,18 +1605,39 @@ async def tp_get_positions() -> str:
     In relay mode: reads data/state/*.json. Falls back to RELAY_URL/health/strategies.
 
     A relay 401/403 is reported LOUD as an auth failure — NOT silently masqueraded
-    as "all flat" (the historical bug this fix closes).
+    as "all flat" (the historical bug this fix closes). Likewise, a state file that
+    cannot be parsed or carries an unrecognised schema is reported LOUD as UNKNOWN,
+    never counted as flat.
 
     Returns (envelope):
-        {"ok": true, "data": {"source", "positions", "count"?}}
-        {"ok": false, "code": "relay_auth_failed" | "relay_unreachable" | "relay_error", "detail": ...}
+        {"ok": true, "data": {"source", "positions", "classification", "count"?}}
+        {"ok": false, "code": "state_files_unreadable" | "relay_auth_failed"
+                             | "relay_unreachable" | "relay_error", "detail": ...}
     """
     state_files = _read_state_files()
     if state_files:
+        open_pos, unknown_pos, flat_pos = _partition_position_states(state_files)
+        classification = {"open": open_pos, "unknown": unknown_pos, "flat": flat_pos}
+        if unknown_pos:
+            return _err(
+                "state_files_unreadable",
+                f"Position state could not be determined for {len(unknown_pos)} "
+                f"state file(s): {', '.join(unknown_pos)}. These are UNREADABLE or "
+                "of an unrecognised schema — they are NOT flat. Treat the account "
+                "as possibly holding a position until this is resolved.",
+                data={
+                    "source": "state_files",
+                    "positions": state_files,
+                    "classification": classification,
+                    "count": len(state_files),
+                },
+                source="state_files",
+            )
         return _ok(
             {
                 "source": "state_files",
                 "positions": state_files,
+                "classification": classification,
                 "count": len(state_files),
             }
         )
@@ -1754,9 +1908,15 @@ async def tp_system_status() -> str:
     and today's P&L vs limits in one call. Relay auth failures are reported in the
     checklist as explicit FAILs, never silently treated as healthy/flat.
 
+    Fails toward NO-GO: "all flat" is only reported when at least one state file was
+    read, parsed, and carried an explicit FLAT marker. Unreadable files, unknown
+    schemas, and the absence of any state file are FAILs, not flat. Any checklist
+    entry that is not PASS/SKIP/WARN blocks and is listed under "blocking".
+
     Returns (envelope):
-        {"ok": true, "data": {"overall_ready", "checklist", "relay", "engine_paused",
-                              "strategies", "positions", "daily_pnl", "sources"}}
+        {"ok": true, "data": {"overall_ready", "blocking", "checklist", "relay",
+                              "engine_paused", "strategies", "positions",
+                              "position_classification", "daily_pnl", "sources"}}
     """
     results: dict[str, object] = {}
     checklist: dict[str, str] = {}
@@ -1827,19 +1987,34 @@ async def tp_system_status() -> str:
         f"WARN — disabled strategies: {', '.join(disabled)}" if disabled else "PASS"
     )
 
-    # 3 — Positions
+    # 3 — Positions. "Flat" must be PROVEN: an unreadable file, an unrecognised
+    # schema, a blank state, or no state files at all are all NO-GO, never flat.
     state_files = _read_state_files()
     results["positions"] = state_files
-    open_pos = [
-        k
-        for k, v in state_files.items()
-        if isinstance(v, dict) and v.get("state") not in ("FLAT", None, "")
-    ]
-    checklist["open_positions"] = (
-        f"{len(open_pos)} open: {', '.join(open_pos)}"
-        if open_pos
-        else "PASS — all flat"
-    )
+    open_pos, unknown_pos, flat_pos = _partition_position_states(state_files)
+    results["position_classification"] = {
+        "open": open_pos,
+        "unknown": unknown_pos,
+        "flat": flat_pos,
+    }
+    if open_pos:
+        checklist["open_positions"] = (
+            f"FAIL — {len(open_pos)} open: {', '.join(open_pos)}"
+        )
+    elif unknown_pos:
+        checklist["open_positions"] = (
+            f"FAIL — position state UNKNOWN for {len(unknown_pos)} file(s): "
+            f"{', '.join(unknown_pos)}. Unreadable or unrecognised state is NOT "
+            "flat — treat as possibly open and do not enter until resolved."
+        )
+    elif flat_pos:
+        checklist["open_positions"] = f"PASS — all flat ({len(flat_pos)} verified)"
+    else:
+        checklist["open_positions"] = (
+            "FAIL — no position evidence: no readable state files under "
+            f"{_state_dir() or 'data/state (RELAY_DIR not set)'}. Flatness cannot "
+            "be confirmed; treat as possibly open."
+        )
 
     # 4 — Daily P&L
     pnl_data: dict[str, object] = {}
@@ -1877,20 +2052,25 @@ async def tp_system_status() -> str:
         f"WARN — low budget: {'; '.join(pnl_warnings)}" if pnl_warnings else "PASS"
     )
 
-    overall_ready = relay_ok and all(
-        v.startswith(("PASS", "SKIP", "WARN"))
-        for v in checklist.values()
-        if not v.startswith("UNKNOWN")
-    )
+    # Anything that is not an explicit PASS/SKIP/WARN blocks. UNKNOWN is NOT
+    # excused here — an unknown check is a reason to hold, not a reason to go.
+    blocking = [
+        f"{name}: {verdict}"
+        for name, verdict in checklist.items()
+        if not verdict.startswith(("PASS", "SKIP", "WARN"))
+    ]
+    overall_ready = relay_ok and not blocking
 
     return _ok(
         {
             "overall_ready": overall_ready,
+            "blocking": blocking,
             "checklist": checklist,
             "relay": results.get("relay"),
             "engine_paused": results.get("engine_paused"),
             "strategies": results.get("strategies"),
             "positions": results.get("positions"),
+            "position_classification": results.get("position_classification"),
             "daily_pnl": results.get("daily_pnl"),
             "sources": {
                 "relay_url": relay_client.base_url() or "not set",
